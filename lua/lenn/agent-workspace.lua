@@ -4912,46 +4912,58 @@ local function restore_agent_panel()
   render_agent_panel()
 end
 
--- Close any running agent terminal to prevent two provider panels at the same time.
--- Checks direct_agent_sessions, current_term (ToggleTerm), and agent_explorer_win.
-local function close_running_agent()
-  -- Close direct agent sessions in agent_win
+-- Several agents may run side by side, one per agent tab: launching a session
+-- never stops the others. Only the same thread is never run twice.
+
+--- Live direct session already attached to `thread_id`, if any.
+local function live_session_for_thread(thread_id)
+  if not thread_id or thread_id == "resume-picker" then return nil end
+  for _, s in ipairs(direct_agent_sessions) do
+    if s.running and s.thread_id == thread_id and s.bufnr and vim.api.nvim_buf_is_valid(s.bufnr) then
+      return s
+    end
+  end
+  return nil
+end
+
+--- Show a direct session in whichever agent window is available.
+local function show_direct_session(session)
+  local win = (agent_win and vim.api.nvim_win_is_valid(agent_win) and agent_win)
+    or (agent_explorer_win and vim.api.nvim_win_is_valid(agent_explorer_win) and agent_explorer_win)
+  current_provider = session.provider
+  current_thread_id = session.thread_id
+  current_term = session
+  selected_agent_tab = session.tab_id
+  if win then
+    vim.api.nvim_win_set_buf(win, session.bufnr)
+    vim.api.nvim_set_current_win(win)
+    vim.cmd.startinsert()
+  end
+  render_agent_tabs()
+end
+
+--- Forget finished sessions that no longer back a tab (no task) and are not on screen.
+local function prune_finished_sessions()
   for i = #direct_agent_sessions, 1, -1 do
     local s = direct_agent_sessions[i]
-    if s.running and s.job then
-      pcall(vim.api.nvim_chan_send, s.job, "\x04")
-      s.running = false
-    end
-    if s.bufnr and vim.api.nvim_buf_is_valid(s.bufnr) then
-      -- If the buffer is displayed in a window, restore the agent panel buffer
-      for _, win in ipairs(vim.api.nvim_list_wins()) do
-        if vim.api.nvim_win_get_buf(win) == s.bufnr then
-          if win == agent_win and vim.api.nvim_win_is_valid(agent_win) then
-            local panel_buf = M.ensure_agent_buf()
-            vim.api.nvim_win_set_buf(win, panel_buf)
-          elseif win == agent_explorer_win and vim.api.nvim_win_is_valid(agent_explorer_win) then
-            local panel_buf = M.ensure_agent_buf()
-            vim.api.nvim_win_set_buf(win, panel_buf)
-          end
-        end
+    if not s.running and not s.task_id and s ~= current_term then
+      local valid = s.bufnr and vim.api.nvim_buf_is_valid(s.bufnr)
+      if not valid or #vim.fn.win_findbuf(s.bufnr) == 0 then
+        if valid then pcall(vim.api.nvim_buf_delete, s.bufnr, { force = true }) end
+        table.remove(direct_agent_sessions, i)
       end
-      pcall(vim.api.nvim_buf_delete, s.bufnr, { force = true })
     end
   end
-  direct_agent_sessions = {}
-
-  -- Close ToggleTerm agent terminal
-  if current_term and current_term.close then
-    pcall(function() current_term:close() end)
-  elseif current_term and current_term.job then
-    pcall(vim.api.nvim_chan_send, current_term.job, "\x04")
-  end
-  current_term = nil
 end
 
 function M.launch_provider(provider_name, thread_id, project_cwd, force_new, initial_prompt, session_context)
-  -- Never allow two provider panels at the same time
-  close_running_agent()
+  -- Resuming a thread that is already running just brings its terminal back.
+  local live = live_session_for_thread(thread_id)
+  if live then
+    show_direct_session(live)
+    return
+  end
+  prune_finished_sessions()
 
   current_provider = provider_name
   current_thread_id = thread_id
@@ -5090,13 +5102,9 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       end
     end, { buffer = term_buf, desc = "Exit terminal" })
 
-    vim.keymap.set("t", "<C-n>", function()
-      -- Close current terminal and start new session
-      if job then
-        vim.api.nvim_chan_send(job, "\x04")
-      end
-      vim.schedule(M.new_session)
-    end, { buffer = term_buf, desc = "New session" })
+    -- New session alongside this one (it keeps running in its own tab).
+    vim.keymap.set("t", "<C-n>", function() vim.schedule(M.new_session) end,
+      { buffer = term_buf, desc = "New session" })
     vim.keymap.set("t", "<C-g>", show_agent_panel, { buffer = term_buf, desc = "Show running agents" })
     vim.keymap.set("t", "<C-Tab>", function() cycle_agent_tab(1) end,
       { buffer = term_buf, desc = "Next agent tab" })
@@ -5192,12 +5200,9 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       end
     end, { buffer = term_buf, desc = "Exit terminal" })
 
-    vim.keymap.set("t", "<C-n>", function()
-      if job then
-        vim.api.nvim_chan_send(job, "\x04")
-      end
-      vim.schedule(M.new_session)
-    end, { buffer = term_buf, desc = "New session" })
+    -- New session alongside this one (it keeps running in its own tab).
+    vim.keymap.set("t", "<C-n>", function() vim.schedule(M.new_session) end,
+      { buffer = term_buf, desc = "New session" })
     vim.keymap.set("t", "<C-g>", show_agent_panel, { buffer = term_buf, desc = "Show running agents" })
     vim.keymap.set("t", "<C-Tab>", function() cycle_agent_tab(1) end,
       { buffer = term_buf, desc = "Next agent tab" })
