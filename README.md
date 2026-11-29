@@ -537,6 +537,7 @@ Each task moves through a lifecycle of states:
 - Press `x` to mark a task as **Terminated** (complete).
 - Press `f` to mark a task as **Failed**.
 - Press `a` to archive a task, or `u` to restore an archived task back to **Pending**.
+- Press `F` to set the files a task owns and `B` to set the tasks it depends on (see [File Ownership and Dependencies](#file-ownership-and-dependencies)).
 
 ### Agent Roles and Permissions
 
@@ -571,6 +572,13 @@ Roles are configured per project in `.nvmoon/agents.json` (merged over the defau
 | `space a N` / `:AgentRoleNew` | Wizard: id, title, description, capabilities, scope → saved to `agents.json` |
 | `:AgentRolesInit` | Create (or open) `.nvmoon/agents.json` in the current project |
 | `:AgentRoleArgs [role]` | Show the Claude Code flags generated for a role |
+
+### File Ownership and Dependencies
+
+When several agents work on the same project at once, give each task the files it owns so they do not step on each other.
+
+- **Files** (`F`, or the last prompt of `+`): globs relative to the project root, e.g. `lua/lenn/agent-roles.lua, tests/**`. On dispatch the agent's scope becomes the task files **narrowed to the role scope**: with Claude Code only those paths get `Edit(...)` permission, and every provider is told in the prompt which files are its own. Task globs outside the role scope are ignored with a warning; if none is left, the task is not dispatched. Without files the role scope applies unchanged.
+- **Dependencies** (`B`): pick the tasks that must be **completed** before this one (select a task to toggle it, `✓ Done` to finish). The task shows `after: …` while they are pending. Dispatching a blocked task asks whether to wait or launch anyway.
 
 ### GitHub Issues Integration
 

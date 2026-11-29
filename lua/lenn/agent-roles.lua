@@ -139,9 +139,42 @@ local function is_whole_project(scope)
   return false
 end
 
+local function scope_matchers(scope)
+  local matchers = {}
+  for _, pattern in ipairs(scope or {}) do
+    local ok, matcher = pcall(vim.glob.to_lpeg, pattern)
+    if ok then table.insert(matchers, matcher) end
+  end
+  return matchers
+end
+
+--- Scope a task actually runs with: the task's own files narrowed to the role
+--- scope. A task glob is kept when it lies inside the role scope (it is matched
+--- as a path against the role globs, so "src/a/**" fits in "src/**").
+--- Returns scope, dropped (task globs outside the role scope).
+--- Without task files the role scope is used unchanged.
+function M.effective_scope(role, files)
+  local role_scope = (role and role.scope) or { "**" }
+  if not files or #files == 0 then return role_scope, {} end
+  if is_whole_project(role_scope) then return vim.deepcopy(files), {} end
+  local matchers = scope_matchers(role_scope)
+  local kept, dropped = {}, {}
+  for _, pattern in ipairs(files) do
+    local inside = false
+    for _, matcher in ipairs(matchers) do
+      if matcher:match(pattern) then inside = true; break end
+    end
+    table.insert(inside and kept or dropped, pattern)
+  end
+  return kept, dropped
+end
+
 -- ─── Prompt ─────────────────────────────────────────────────────────────────
 
-function M.system_prompt(name, role)
+--- opts.scope overrides the role scope (task files ∩ role scope).
+function M.system_prompt(name, role, opts)
+  opts = opts or {}
+  local scope = opts.scope or role.scope or {}
   local lines = {
     string.format("Rol asignado: %s (%s).", role.title or name, name),
     role.description or "",
@@ -149,7 +182,10 @@ function M.system_prompt(name, role)
     "Capacidades permitidas: " .. table.concat(role.capabilities or {}, ", ") .. ".",
   }
   if has(role, "edit") or has(role, "create") or has(role, "delete") then
-    table.insert(lines, "Solo puedes modificar archivos dentro de este alcance: " .. table.concat(role.scope or {}, ", ") .. ".")
+    table.insert(lines, "Solo puedes modificar archivos dentro de este alcance: " .. table.concat(scope, ", ") .. ".")
+    if opts.scope then
+      table.insert(lines, "Ese alcance son los archivos de tu tarea: otros agentes pueden estar trabajando en el resto del proyecto.")
+    end
   else
     table.insert(lines, "No puedes modificar archivos: tu trabajo es de solo lectura.")
   end
@@ -167,12 +203,13 @@ end
 function M.claude_permissions(cwd, name, role, extra)
   local config = M.load(cwd)
   local allow, deny = {}, {}
+  local scope = (extra and extra.scope) or role.scope
 
   if has(role, "edit") or has(role, "create") then
-    if is_whole_project(role.scope) then
+    if is_whole_project(scope) then
       table.insert(allow, "Edit")
     else
-      for _, pattern in ipairs(role.scope or {}) do
+      for _, pattern in ipairs(scope or {}) do
         table.insert(allow, "Edit(" .. pattern .. ")")
       end
     end
@@ -211,7 +248,7 @@ function M.claude_args(cwd, name, extra)
   local permissions, enforcement = M.claude_permissions(cwd, name, role, extra)
   local args = {
     "--settings", vim.fn.shellescape(vim.json.encode({ permissions = permissions })),
-    "--append-system-prompt", vim.fn.shellescape(M.system_prompt(name, role)),
+    "--append-system-prompt", vim.fn.shellescape(M.system_prompt(name, role, { scope = extra and extra.scope })),
   }
   if enforcement == "strict" then
     vim.list_extend(args, { "--permission-mode", "dontAsk" })
@@ -234,14 +271,12 @@ end
 -- ─── Scope check (used after a session ends) ────────────────────────────────
 
 --- Files in `paths` (relative to project root) that fall outside the role scope.
-function M.out_of_scope(cwd, name, paths)
+--- `scope` (optional) overrides the role scope, e.g. a task's effective scope.
+function M.out_of_scope(cwd, name, paths, scope)
   local role = M.get(cwd, name)
-  if not role or is_whole_project(role.scope) then return {} end
-  local matchers = {}
-  for _, pattern in ipairs(role.scope or {}) do
-    local ok, lpeg_pattern = pcall(vim.glob.to_lpeg, pattern)
-    if ok then table.insert(matchers, lpeg_pattern) end
-  end
+  scope = scope or (role and role.scope)
+  if not scope or is_whole_project(scope) then return {} end
+  local matchers = scope_matchers(scope)
   local outside = {}
   for _, path in ipairs(paths or {}) do
     local inside = false
@@ -265,12 +300,13 @@ function M.short(cwd, name)
 end
 
 --- One-line description of the role a session runs with (agent winbar).
-function M.statusline(cwd, name, provider_name)
+--- `scope` (optional): the effective scope of the session, when narrowed by a task.
+function M.statusline(cwd, name, provider_name, scope)
   local icon = require("lenn.icons").task_role or ""
   if not name then return icon .. " sin rol" end
   local role = M.get(cwd, name)
   if not role then return icon .. " " .. name .. " (desconocido)" end
-  local text = string.format("%s %s · %s", icon, role.title or name, table.concat(role.scope or {}, " "))
+  local text = string.format("%s %s · %s", icon, role.title or name, table.concat(scope or role.scope or {}, " "))
   if provider_name and not M.supports(provider_name) then
     text = text .. " (no aplicado)"
   else

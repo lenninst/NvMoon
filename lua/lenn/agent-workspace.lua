@@ -2850,6 +2850,23 @@ local function render_tasks()
               table.concat(role.scope or {}, " ")) or (task.role .. " (unknown role)")
             table.insert(details, { nf.task_role, label, role and "AgentTaskDetailIcon" or "AgentTaskFailed" })
           end
+          if task.files and #task.files > 0 then
+            table.insert(details, { nf.task_files, table.concat(task.files, " ") })
+          end
+          if task.depends_on and #task.depends_on > 0 then
+            local names, blocked = {}, false
+            for _, id in ipairs(task.depends_on) do
+              local dep = tasks_module.find(cwd, id)
+              if dep then
+                table.insert(names, dep.title or id)
+                if dep.status ~= "completed" then blocked = true end
+              end
+            end
+            if #names > 0 then
+              table.insert(details, { nf.task_depends, (blocked and "after: " or "done: ") .. table.concat(names, ", "),
+                blocked and "AgentTaskPending" or "AgentTaskCompleted" })
+            end
+          end
           if task.acceptance_criteria and task.acceptance_criteria ~= "" then
             table.insert(details, { nf.task_criteria, task.acceptance_criteria })
           end
@@ -3009,12 +3026,16 @@ local function add_local_task()
         if command == nil then return end
         require("lenn.agent-roles").select(cwd, function(role, cancelled)
           if cancelled then return end
-          local task = require("lenn.agent-tasks").add_local(cwd, title, criteria, command, role)
-          if not task then
-            vim.notify("Could not save task", vim.log.levels.ERROR)
-            return
-          end
-          refresh_tasks(cwd)
+          vim.ui.input({ prompt = "Files this task owns (globs, optional): ", completion = "file" }, function(files)
+            if files == nil then return end
+            local tasks = require("lenn.agent-tasks")
+            local task = tasks.add_local(cwd, title, criteria, command, role, { files = tasks.parse_list(files) })
+            if not task then
+              vim.notify("Could not save task", vim.log.levels.ERROR)
+              return
+            end
+            refresh_tasks(cwd)
+          end)
         end, { prompt = "Task role:" })
       end)
     end)
@@ -3037,6 +3058,60 @@ local function set_task_role()
     require("lenn.agent-tasks").update_local(entry.cwd, tracked.id, { role = role or vim.NIL })
     refresh_tasks(entry.cwd)
   end, { prompt = "Role for “" .. (tracked.title or "task") .. "”:" })
+end
+
+--- F: files (globs) owned by the task under the cursor.
+local function set_task_files()
+  local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
+  if not entry or (entry.kind ~= "local" and entry.kind ~= "issue") then return end
+  local tracked = get_tracked_task(entry)
+  if not tracked then return end
+  vim.ui.input({
+    prompt = "Files “" .. (tracked.title or "task") .. "” owns (globs, empty = role scope): ",
+    default = table.concat(tracked.files or {}, ", "),
+    completion = "file",
+  }, function(text)
+    if text == nil then return end
+    local files = require("lenn.agent-tasks").parse_list(text)
+    require("lenn.agent-tasks").update_local(entry.cwd, tracked.id, { files = #files > 0 and files or vim.NIL })
+    refresh_tasks(entry.cwd)
+  end)
+end
+
+--- B: tasks that must be completed before the one under the cursor (toggle list).
+local function set_task_depends()
+  local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
+  if not entry or (entry.kind ~= "local" and entry.kind ~= "issue") then return end
+  local tasks = require("lenn.agent-tasks")
+  local tracked = get_tracked_task(entry)
+  if not tracked then return end
+  local function pick()
+    local current = tasks.find(entry.cwd, tracked.id) or tracked
+    local selected = {}
+    for _, id in ipairs(current.depends_on or {}) do selected[id] = true end
+    local items = { { done = true, label = "✓ Done" } }
+    for _, task in ipairs(tasks.local_tasks(entry.cwd)) do
+      if task.id ~= tracked.id and task.status ~= "archived" then
+        table.insert(items, { task = task, label = string.format("[%s] %s  (%s)",
+          selected[task.id] and "x" or " ", task.title or task.id, task.status or "pending") })
+      end
+    end
+    vim.ui.select(items, {
+      prompt = "“" .. (tracked.title or "task") .. "” runs after:",
+      format_item = function(item) return item.label end,
+    }, function(item)
+      if not item or item.done then return end
+      local deps = {}
+      for _, id in ipairs(current.depends_on or {}) do
+        if id ~= item.task.id then table.insert(deps, id) end
+      end
+      if not selected[item.task.id] then table.insert(deps, item.task.id) end
+      tasks.update_local(entry.cwd, tracked.id, { depends_on = #deps > 0 and deps or vim.NIL })
+      refresh_tasks(entry.cwd)
+      vim.schedule(pick)
+    end)
+  end
+  pick()
 end
 
 local function set_task_status_for_id(cwd, task_id, status)
@@ -3202,9 +3277,7 @@ local function send_task_to_session(entry, prompt, session)
   end
 end
 
-local function dispatch_task()
-  local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
-  if not entry then return end
+local function dispatch_entry(entry)
   local task = entry.task
   local title = task.title or "Untitled task"
   local prompt = "Work on this task in the current project.\n\nTask: " .. title
@@ -3227,9 +3300,27 @@ local function dispatch_task()
     vim.notify("Unknown role '" .. role_name .. "' — dispatching without restrictions", vim.log.levels.WARN)
     role_name = nil
   end
+
+  -- Ownership: the task's files narrowed to the role scope (nil = role scope).
+  local scope
+  if task.files and #task.files > 0 then
+    local dropped
+    scope, dropped = roles.effective_scope(role, task.files)
+    if #dropped > 0 then
+      vim.notify("Outside the role scope, ignored: " .. table.concat(dropped, ", "), vim.log.levels.WARN)
+    end
+    if #scope == 0 then
+      vim.notify("None of the task files is inside the scope of role '" .. tostring(role_name)
+        .. "' — fix them with F or change the role with R", vim.log.levels.ERROR)
+      return
+    end
+    prompt = prompt .. "\n\nFiles this task owns (edit only these; other agents may be working on the rest of the project):\n- "
+      .. table.concat(scope, "\n- ")
+  end
+
   local function prompt_for(provider_name)
     if role and not roles.supports(provider_name) then
-      return roles.system_prompt(role_name, role) .. "\n\n" .. prompt
+      return roles.system_prompt(role_name, role, { scope = scope }) .. "\n\n" .. prompt
     end
     return prompt
   end
@@ -3257,7 +3348,7 @@ local function dispatch_task()
       -- can only be stated in the prompt.
       local session_prompt = prompt
       if role and chosen.session.role ~= role_name then
-        session_prompt = roles.system_prompt(role_name, role) .. "\n\n" .. prompt
+        session_prompt = roles.system_prompt(role_name, role, { scope = scope }) .. "\n\n" .. prompt
         vim.notify("Session was not launched with role '" .. role_name .. "': permissions are not enforced",
           vim.log.levels.WARN)
       end
@@ -3296,10 +3387,26 @@ local function dispatch_task()
           tab_id = "task:" .. tracked.id,
           change_snapshot = project_file_stats(entry.cwd),
           role = role_name,
+          scope = scope,
           test_commands = { task.verification_command },
         })
       end)
     end
+  end)
+end
+
+--- Dispatch the task under the cursor; warns first when it is blocked by
+--- dependencies that are not completed yet.
+local function dispatch_task()
+  local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
+  if not entry or (entry.kind ~= "local" and entry.kind ~= "issue") then return end
+  local pending = entry.kind == "local" and require("lenn.agent-tasks").pending_dependencies(entry.cwd, entry.task) or {}
+  if #pending == 0 then return dispatch_entry(entry) end
+  local names = vim.tbl_map(function(t) return "“" .. (t.title or t.id) .. "” (" .. (t.status or "pending") .. ")" end, pending)
+  vim.ui.select({ "Esperar", "Lanzar igual" }, {
+    prompt = "Bloqueada por " .. table.concat(names, ", ") .. ":",
+  }, function(choice)
+    if choice == "Lanzar igual" then dispatch_entry(entry) end
   end)
 end
 
@@ -4067,6 +4174,10 @@ function M.ensure_threads_buf()
     { buffer = threads_buf, desc = "Verify task criteria" })
   vim.keymap.set("n", "R", function() if active_threads_tab == "tasks" then set_task_role() end end,
     { buffer = threads_buf, desc = "Set task role" })
+  vim.keymap.set("n", "F", function() if active_threads_tab == "tasks" then set_task_files() end end,
+    { buffer = threads_buf, desc = "Set files the task owns" })
+  vim.keymap.set("n", "B", function() if active_threads_tab == "tasks" then set_task_depends() end end,
+    { buffer = threads_buf, desc = "Set task dependencies" })
   vim.keymap.set("n", "S", function()
     if active_threads_tab ~= "threads" then return end
     local thread = thread_row_map[vim.api.nvim_win_get_cursor(0)[1]]
@@ -4413,7 +4524,8 @@ render_agent_tabs = function()
     local group = tab.id == selected_agent_tab and "AgentTabActive" or "AgentTabInactive"
     table.insert(items, "%#" .. group .. "# " .. label .. " %#Normal# ")
     if tab.id == selected_agent_tab and tab.kind ~= "providers" then
-      selected_role = roles.statusline(tab.cwd, tab.role, tab.provider):gsub("%%", "%%%%")
+      selected_role = roles.statusline(tab.cwd, tab.role, tab.provider, tab.session and tab.session.scope)
+        :gsub("%%", "%%%%")
     end
   end
   vim.wo[agent_win].winbar = table.concat(items, "  ") .. "%="
@@ -5005,13 +5117,14 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
   local role_args = ""
   if role_name then
     role_args = require("lenn.agent-roles").provider_args(provider_name, project_cwd, role_name,
-      { test_commands = session_context.test_commands })
+      { test_commands = session_context.test_commands, scope = session_context.scope })
   end
   if role_args ~= "" and not initial_prompt then
     cmd = cmd .. " " .. role_args
   end
   if role_name then
-    vim.notify(provider_name .. " → " .. require("lenn.agent-roles").statusline(project_cwd, role_name, provider_name),
+    vim.notify(provider_name .. " → " .. require("lenn.agent-roles").statusline(project_cwd, role_name, provider_name,
+      session_context.scope),
       vim.log.levels.INFO)
   end
   if initial_prompt then
@@ -5050,6 +5163,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       task_title = session_context and session_context.task_title,
       change_snapshot = session_context and session_context.change_snapshot,
       role = role_name,
+      scope = session_context and session_context.scope,
       bufnr = term_buf,
       started_at = os.time(),
       running = true,
@@ -5151,6 +5265,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       task_title = session_context and session_context.task_title,
       change_snapshot = session_context and session_context.change_snapshot,
       role = role_name,
+      scope = session_context and session_context.scope,
       bufnr = term_buf,
       started_at = os.time(),
       running = true,

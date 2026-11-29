@@ -81,7 +81,9 @@ function M.track_issue(cwd, issue)
   return nil
 end
 
-function M.add_local(cwd, title, acceptance_criteria, verification_command, role)
+--- extra (optional): { files = {globs}, depends_on = {task ids} }
+function M.add_local(cwd, title, acceptance_criteria, verification_command, role, extra)
+  extra = extra or {}
   local store = read_store()
   local key = M.project_key(cwd)
   store[key] = type(store[key]) == "table" and store[key] or {}
@@ -91,6 +93,8 @@ function M.add_local(cwd, title, acceptance_criteria, verification_command, role
     acceptance_criteria = acceptance_criteria,
     verification_command = verification_command,
     role = role,
+    files = extra.files and #extra.files > 0 and extra.files or nil,
+    depends_on = extra.depends_on and #extra.depends_on > 0 and extra.depends_on or nil,
     status = "pending",
     done = false,
     created_at = os.time(),
@@ -124,6 +128,62 @@ function M.delete_local(cwd, task_id)
     end
   end
   return false
+end
+
+-- ─── Ownership & dependencies ───────────────────────────────────────────────
+--
+-- task.files      globs relative to the project root: the files this task owns.
+--                 Combined with the role scope it limits what the agent may edit.
+-- task.depends_on ids of tasks that must be completed before this one starts.
+
+--- "a, b c" → { "a", "b", "c" }
+function M.parse_list(text)
+  local result = {}
+  for item in (text or ""):gmatch("[^,%s]+") do table.insert(result, item) end
+  return result
+end
+
+function M.find(cwd, task_id)
+  for _, task in ipairs(M.local_tasks(cwd)) do
+    if task.id == task_id then return task end
+  end
+  return nil
+end
+
+--- Dependencies of `task` that are not completed yet (deleted ids are ignored).
+function M.pending_dependencies(cwd, task)
+  local pending = {}
+  for _, id in ipairs(task.depends_on or {}) do
+    local dep = M.find(cwd, id)
+    if dep and dep.status ~= "completed" then table.insert(pending, dep) end
+  end
+  return pending
+end
+
+--- Concrete files (relative to `root`) matched by the globs: tracked and
+--- untracked-but-not-ignored files, plus literal paths that do not exist yet
+--- (files the task is expected to create).
+function M.resolve_files(root, globs)
+  local result, seen = {}, {}
+  local function add(path)
+    if not seen[path] then seen[path] = true; table.insert(result, path) end
+  end
+  local matchers = {}
+  for _, pattern in ipairs(globs or {}) do
+    local ok, matcher = pcall(vim.glob.to_lpeg, pattern)
+    if ok then table.insert(matchers, matcher) end
+    if not pattern:find("[%*%?%[{]") then add(pattern) end
+  end
+  if #matchers == 0 or vim.fn.executable("git") ~= 1 then return result end
+  local listed = vim.system({ "git", "ls-files", "--cached", "--others", "--exclude-standard" },
+    { cwd = root, text = true }):wait()
+  if listed.code ~= 0 then return result end
+  for path in (listed.stdout or ""):gmatch("[^\n]+") do
+    for _, matcher in ipairs(matchers) do
+      if matcher:match(path) then add(path); break end
+    end
+  end
+  return result
 end
 
 function M.issues(cwd, callback)
