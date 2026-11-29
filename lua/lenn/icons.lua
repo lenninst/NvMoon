@@ -66,6 +66,7 @@ local M = {
   task_list = "",
   task_criteria = "",
   task_verify = "",
+  task_role = "\u{f0004}",
   task_history = "",
   issue = "",
   issue_tracked = "",

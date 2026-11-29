@@ -141,6 +141,19 @@ local function job_running(job)
   return ok and res[1] == -1
 end
 
+-- Paste text into a running agent terminal and submit it (any provider).
+-- Returns ok, err.
+function M.paste(job, provider, text)
+  if not job or not job_running(job) then return false, "session is not running" end
+  local payload = text
+  if use_bracketed_paste(provider) then payload = "\27[200~" .. text .. "\27[201~" end
+  local ok, err = pcall(vim.api.nvim_chan_send, job, payload)
+  if not ok then return false, err end
+  -- TUIs need a moment to finish handling the paste before Enter submits it
+  vim.defer_fn(function() pcall(vim.api.nvim_chan_send, job, "\r") end, 80)
+  return true
+end
+
 function M.build_prompt()
   local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(state.buf, 0, -1, false), "\n"))
   local ctx = make_ctx()
@@ -166,15 +179,11 @@ function M.send()
   if prompt == "" then return end
   for _, w in ipairs(warnings) do vim.notify("agent-context: " .. w, vim.log.levels.WARN) end
 
-  local payload = prompt
-  if use_bracketed_paste(session.provider) then payload = "\27[200~" .. prompt .. "\27[201~" end
-  local ok, err = pcall(vim.api.nvim_chan_send, session.job, payload)
+  local ok, err = M.paste(session.job, session.provider, prompt)
   if not ok then
     vim.notify("agent-context: send failed: " .. tostring(err), vim.log.levels.ERROR)
     return
   end
-  -- TUIs need a moment to finish handling the paste before Enter submits it
-  vim.defer_fn(function() pcall(vim.api.nvim_chan_send, session.job, "\r") end, 80)
 
   vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, {})
   vim.api.nvim_buf_clear_namespace(state.buf, ns, 0, -1)

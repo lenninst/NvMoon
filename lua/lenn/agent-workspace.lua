@@ -2844,6 +2844,12 @@ local function render_tasks()
           task_row_map[row] = { kind = "local", task = task, cwd = cwd }
 
           local details = {}
+          if task.role and task.role ~= "" then
+            local role = require("lenn.agent-roles").get(cwd, task.role)
+            local label = role and string.format("%s · %s", role.title or task.role,
+              table.concat(role.scope or {}, " ")) or (task.role .. " (unknown role)")
+            table.insert(details, { nf.task_role, label, role and "AgentTaskDetailIcon" or "AgentTaskFailed" })
+          end
           if task.acceptance_criteria and task.acceptance_criteria ~= "" then
             table.insert(details, { nf.task_criteria, task.acceptance_criteria })
           end
@@ -3001,12 +3007,15 @@ local function add_local_task()
       if criteria == nil then return end
       vim.ui.input({ prompt = "Verification command (optional): " }, function(command)
         if command == nil then return end
-        local task = require("lenn.agent-tasks").add_local(cwd, title, criteria, command)
-        if not task then
-          vim.notify("Could not save task", vim.log.levels.ERROR)
-          return
-        end
-        refresh_tasks(cwd)
+        require("lenn.agent-roles").select(cwd, function(role, cancelled)
+          if cancelled then return end
+          local task = require("lenn.agent-tasks").add_local(cwd, title, criteria, command, role)
+          if not task then
+            vim.notify("Could not save task", vim.log.levels.ERROR)
+            return
+          end
+          refresh_tasks(cwd)
+        end, { prompt = "Task role:" })
       end)
     end)
   end)
@@ -3015,6 +3024,19 @@ end
 local function get_tracked_task(entry)
   if entry.kind == "local" then return entry.task end
   return require("lenn.agent-tasks").track_issue(entry.cwd, entry.task)
+end
+
+local function set_task_role()
+  local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
+  if not entry or (entry.kind ~= "local" and entry.kind ~= "issue") then return end
+  local tracked = get_tracked_task(entry)
+  if not tracked then return end
+  require("lenn.agent-roles").select(entry.cwd, function(role, cancelled)
+    if cancelled then return end
+    -- vim.NIL so the key is really cleared in the JSON store
+    require("lenn.agent-tasks").update_local(entry.cwd, tracked.id, { role = role or vim.NIL })
+    refresh_tasks(entry.cwd)
+  end, { prompt = "Role for “" .. (tracked.title or "task") .. "”:" })
 end
 
 local function set_task_status_for_id(cwd, task_id, status)
@@ -3197,6 +3219,21 @@ local function dispatch_task()
   end
   if task.body and task.body ~= "" then prompt = prompt .. "\n\nDetails:\n" .. task.body end
 
+  -- Role: enforced through provider flags when supported, otherwise only stated in the prompt.
+  local roles = require("lenn.agent-roles")
+  local role_name = task.role
+  local role = roles.get(entry.cwd, role_name)
+  if role_name and not role then
+    vim.notify("Unknown role '" .. role_name .. "' — dispatching without restrictions", vim.log.levels.WARN)
+    role_name = nil
+  end
+  local function prompt_for(provider_name)
+    if role and not roles.supports(provider_name) then
+      return roles.system_prompt(role_name, role) .. "\n\n" .. prompt
+    end
+    return prompt
+  end
+
   -- Build options: active sessions first, then "New thread..."
   local options = {}
   local runningSessions = get_running_project_sessions()
@@ -3216,11 +3253,22 @@ local function dispatch_task()
   }, function(chosen)
     if not chosen then return end
     if chosen.kind == "session" then
-      -- Send to active session
-      send_task_to_session(entry, prompt, chosen.session)
+      -- Send to active session: its permissions were fixed at launch, so the role
+      -- can only be stated in the prompt.
+      local session_prompt = prompt
+      if role and chosen.session.role ~= role_name then
+        session_prompt = roles.system_prompt(role_name, role) .. "\n\n" .. prompt
+        vim.notify("Session was not launched with role '" .. role_name .. "': permissions are not enforced",
+          vim.log.levels.WARN)
+      end
+      send_task_to_session(entry, session_prompt, chosen.session)
     elseif chosen.kind == "provider" then
       -- Create new thread with the selected provider
       local provider = chosen.provider
+      if role and not roles.supports(provider.name) then
+        vim.notify(provider.name .. " has no permission translation yet: role '" .. role_name
+          .. "' goes in the prompt only", vim.log.levels.WARN)
+      end
       local tracked = get_tracked_task(entry)
       if not tracked then
         vim.notify("Could not save this task", vim.log.levels.ERROR)
@@ -3238,7 +3286,7 @@ local function dispatch_task()
         open_panels()
       end
       collect_threads(function(previous_threads)
-        launch_in_project(provider.name, entry.cwd, prompt, function()
+        launch_in_project(provider.name, entry.cwd, prompt_for(provider.name), function()
           local launched_session = current_term
           link_new_task_thread(entry.cwd, tracked, provider.name, previous_threads, launched_session)
           render_agent_panel()
@@ -3247,6 +3295,8 @@ local function dispatch_task()
           task_title = title,
           tab_id = "task:" .. tracked.id,
           change_snapshot = project_file_stats(entry.cwd),
+          role = role_name,
+          test_commands = { task.verification_command },
         })
       end)
     end
@@ -4015,6 +4065,20 @@ function M.ensure_threads_buf()
     { buffer = threads_buf, desc = "Open linked task thread" })
   vim.keymap.set("n", "v", function() if active_threads_tab == "tasks" then verify_task() end end,
     { buffer = threads_buf, desc = "Verify task criteria" })
+  vim.keymap.set("n", "R", function() if active_threads_tab == "tasks" then set_task_role() end end,
+    { buffer = threads_buf, desc = "Set task role" })
+  vim.keymap.set("n", "S", function()
+    if active_threads_tab ~= "threads" then return end
+    local thread = thread_row_map[vim.api.nvim_win_get_cursor(0)[1]]
+    if not thread then
+      vim.notify("Put the cursor on a thread to summarize it", vim.log.levels.INFO)
+      return
+    end
+    require("lenn.agent-handoff").transfer({ source = thread })
+  end, { buffer = threads_buf, desc = "Pass thread context to another thread" })
+  vim.keymap.set("n", "H", function()
+    require("lenn.agent-handoff").browse(selected_project_cwd())
+  end, { buffer = threads_buf, desc = "Browse handoffs" })
   vim.keymap.set("n", "p", switch_task_pill, { buffer = threads_buf, desc = "Switch Local/GitHub pill" })
   -- Not <Space>: a buffer-local <Space> (esp. with nowait) swallows <leader>,
   -- which broke the workspace keys (<leader>w1..w4) inside this panel.
@@ -4247,6 +4311,7 @@ local function get_active_sessions()
       started_at = t.start_time or 0,
       task_id = vim.b[t.bufnr] and vim.b[t.bufnr].agent_task_id,
       task_title = vim.b[t.bufnr] and vim.b[t.bufnr].agent_task_title,
+      role = vim.b[t.bufnr] and vim.b[t.bufnr].agent_role,
       thread_id = vim.b[t.bufnr] and vim.b[t.bufnr].agent_thread_id,
       terminal = t,
       kind = "toggleterm",
@@ -4306,6 +4371,8 @@ local function get_agent_tabs()
       kind = "session",
       session = session,
       provider = session.provider,
+      role = session.role,
+      cwd = session.cwd,
     }
   end
 
@@ -4319,6 +4386,7 @@ local function get_agent_tabs()
         cwd = cwd,
         provider = task.thread.provider,
         thread_id = task.thread.id,
+        role = task.role,
       }
     end
   end
@@ -4334,14 +4402,22 @@ render_agent_tabs = function()
   end
   if not present then selected_agent_tab = "providers" end
   local items = {}
+  local roles = require("lenn.agent-roles")
+  local selected_role = ""
   for index, tab in ipairs(agent_tabs_cache) do
     local label = tab.label:gsub("%%", "%%%%")
     if #label > 18 then label = label:sub(1, 15) .. "..." end
+    -- Role badge: [dev] Task title
+    if tab.role then label = "[" .. roles.short(tab.cwd, tab.role) .. "] " .. label end
     if agent_tab_numbers_visible then label = tostring(index) .. " " .. label end
     local group = tab.id == selected_agent_tab and "AgentTabActive" or "AgentTabInactive"
     table.insert(items, "%#" .. group .. "# " .. label .. " %#Normal# ")
+    if tab.id == selected_agent_tab and tab.kind ~= "providers" then
+      selected_role = roles.statusline(tab.cwd, tab.role, tab.provider):gsub("%%", "%%%%")
+    end
   end
   vim.wo[agent_win].winbar = table.concat(items, "  ") .. "%="
+    .. (selected_role ~= "" and ("%#Comment#" .. selected_role .. " ") or "")
 end
 
 -- Row -> provider name for the Providers cover (used by <CR> in agent_buf).
@@ -4912,12 +4988,26 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       cmd = cmd .. " " .. thread_id
     end
   end
+  -- Role permissions (lenn.agent-roles): translated into provider flags.
+  local role_name = session_context and session_context.role
+  local role_args = ""
+  if role_name then
+    role_args = require("lenn.agent-roles").provider_args(provider_name, project_cwd, role_name,
+      { test_commands = session_context.test_commands })
+  end
+  if role_args ~= "" and not initial_prompt then
+    cmd = cmd .. " " .. role_args
+  end
+  if role_name then
+    vim.notify(provider_name .. " → " .. require("lenn.agent-roles").statusline(project_cwd, role_name, provider_name),
+      vim.log.levels.INFO)
+  end
   if initial_prompt then
     local quoted_prompt = vim.fn.shellescape(initial_prompt)
     if provider_name == "OpenCode" then
       cmd = "opencode mini --prompt " .. quoted_prompt
     elseif provider_name == "Claude Code" then
-      cmd = "claude " .. quoted_prompt
+      cmd = "claude " .. (role_args ~= "" and (role_args .. " ") or "") .. quoted_prompt
     elseif provider_name == "Codex" then
       cmd = "codex " .. quoted_prompt
     else
@@ -4947,6 +5037,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       task_id = session_context and session_context.task_id,
       task_title = session_context and session_context.task_title,
       change_snapshot = session_context and session_context.change_snapshot,
+      role = role_name,
       bufnr = term_buf,
       started_at = os.time(),
       running = true,
@@ -4957,6 +5048,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     vim.b[term_buf].agent_thread_id = thread_id
     vim.b[term_buf].agent_task_id = session.task_id
     vim.b[term_buf].agent_task_title = session.task_title
+    vim.b[term_buf].agent_role = session.role
     local job = vim.fn.termopen({ shell, shell_arg, cmd }, {
       cwd = project_cwd,
       on_exit = function(_, code)
@@ -5050,6 +5142,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       task_id = session_context and session_context.task_id,
       task_title = session_context and session_context.task_title,
       change_snapshot = session_context and session_context.change_snapshot,
+      role = role_name,
       bufnr = term_buf,
       started_at = os.time(),
       running = true,
@@ -5060,6 +5153,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     vim.b[term_buf].agent_thread_id = thread_id
     vim.b[term_buf].agent_task_id = session.task_id
     vim.b[term_buf].agent_task_title = session.task_title
+    vim.b[term_buf].agent_role = session.role
     local job = vim.fn.termopen({ shell, shell_arg, cmd }, {
       cwd = project_cwd,
       on_exit = function(_, code)
@@ -5179,6 +5273,8 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     vim.b[bufnr].agent_thread_id = thread_id
     vim.b[bufnr].agent_task_id = current_term.task_id
     vim.b[bufnr].agent_task_title = current_term.task_title
+    current_term.role = role_name
+    vim.b[bufnr].agent_role = role_name
     selected_agent_tab = current_term.tab_id
     if current_term.task_id and current_term.change_snapshot then
       local review_context = { cwd = project_cwd, change_snapshot = current_term.change_snapshot }
@@ -5241,6 +5337,50 @@ function M.active_session()
     cwd = b.agent_project_cwd or s.cwd or s.dir,
     thread_id = b.agent_thread_id or s.thread_id,
   }
+end
+
+function M.get_providers()
+  return providers
+end
+
+-- Running agent sessions of the current project, normalized for other modules:
+-- { provider, job, bufnr, cwd, thread_id, tab_id, title, started_at, role, raw }
+function M.running_sessions()
+  local result = {}
+  for _, s in ipairs(get_running_project_sessions()) do
+    local bufnr = s.bufnr or (s.terminal and s.terminal.bufnr)
+    local b = (bufnr and vim.api.nvim_buf_is_valid(bufnr)) and vim.b[bufnr] or {}
+    if s.running ~= false then
+      table.insert(result, {
+        provider = s.provider or b.agent_provider,
+        job = s.job or s.job_id or (s.terminal and (s.terminal.job_id or s.terminal.job)) or b.terminal_job_id,
+        bufnr = bufnr,
+        cwd = s.cwd or b.agent_project_cwd,
+        thread_id = s.thread_id or b.agent_thread_id,
+        tab_id = s.tab_id,
+        title = s.task_title or s.name,
+        started_at = s.started_at,
+        role = s.role,
+        raw = s,
+      })
+    end
+  end
+  return result
+end
+
+-- Show a session in the agent panel.
+function M.focus_session(session)
+  if session and session.tab_id then select_agent_tab(session.tab_id) end
+end
+
+-- Start a new thread in project_cwd with an initial prompt (used by handoffs).
+function M.start_thread_with_prompt(provider_name, project_cwd, prompt)
+  if current_workspace_mode ~= "full" then
+    M.set_mode("full")
+  elseif not panels_visible then
+    open_panels()
+  end
+  launch_in_project(provider_name, project_cwd, prompt, function() render_agent_panel() end)
 end
 
 -- All saved threads across providers/projects, newest first (async because
@@ -5583,6 +5723,8 @@ local function setup_commands()
 end
 
 setup_commands()
+require("lenn.agent-roles") -- registers :AgentRolesInit / :AgentRoleArgs
+require("lenn.agent-handoff") -- registers :AgentHandoff / :AgentHandoffs
 
 function M.refresh()
   M.refresh_threads()

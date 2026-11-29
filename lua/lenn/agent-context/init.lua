@@ -18,6 +18,7 @@ M.config = {
   open_key = "<C-a>",      -- terminal mode, agent buffers: open compose
   popover_key = "<C-a>",   -- inside compose (insert/normal): open popover
   trigger = "@",           -- inside compose (insert): open popover after whitespace
+  transfer_key = "<M-h>",  -- terminal/normal, agent buffers: pass context to another thread
   send_key = "<C-s>",
   bracketed_paste = true,  -- boolean, or { ["Provider Name"] = false, default = true }
   limits = {
@@ -40,6 +41,7 @@ M.categories = {
   { id = "files", name = "Files & Directories", icon = nf.ui_folder },
   { id = "symbols", name = "Symbols", icon = nf.lualine_outline },
   { id = "threads", name = "Threads", icon = nf.thread },
+  { id = "handoff", name = "Handoffs", icon = nf.task_history or nf.thread },
   { id = "image", name = "Image", icon = nf.image },
   { id = "selection", name = "Selection", icon = nf.selection },
   { id = "branch_diff", name = "Branch Diff", icon = nf.explorer_git },
@@ -85,6 +87,10 @@ local function install_terminal_map(buf)
     { buffer = buf, desc = "Agent: compose with context", nowait = true })
   vim.keymap.set("n", M.config.open_key, function() require("lenn.agent-context.compose").open() end,
     { buffer = buf, desc = "Agent: compose with context", nowait = true })
+  if M.config.transfer_key then
+    vim.keymap.set({ "t", "n" }, M.config.transfer_key, function() require("lenn.agent-handoff").transfer() end,
+      { buffer = buf, desc = "Agent: pass this thread's context to another thread", nowait = true })
+  end
 end
 
 function M.setup(opts)

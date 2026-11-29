@@ -49,7 +49,9 @@ function M.update_local(cwd, task_id, fields)
   local tasks = store[M.project_key(cwd)] or {}
   for _, task in ipairs(tasks) do
     if task.id == task_id then
-      for key, value in pairs(fields) do task[key] = value end
+      for key, value in pairs(fields) do
+        if value == vim.NIL then task[key] = nil else task[key] = value end
+      end
       if fields.status then task.done = fields.status == "completed" end
       return write_store(store)
     end
@@ -79,7 +81,7 @@ function M.track_issue(cwd, issue)
   return nil
 end
 
-function M.add_local(cwd, title, acceptance_criteria, verification_command)
+function M.add_local(cwd, title, acceptance_criteria, verification_command, role)
   local store = read_store()
   local key = M.project_key(cwd)
   store[key] = type(store[key]) == "table" and store[key] or {}
@@ -88,6 +90,7 @@ function M.add_local(cwd, title, acceptance_criteria, verification_command)
     title = title,
     acceptance_criteria = acceptance_criteria,
     verification_command = verification_command,
+    role = role,
     status = "pending",
     done = false,
     created_at = os.time(),

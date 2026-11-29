@@ -538,6 +538,40 @@ Each task moves through a lifecycle of states:
 - Press `f` to mark a task as **Failed**.
 - Press `a` to archive a task, or `u` to restore an archived task back to **Pending**.
 
+### Agent Roles and Permissions
+
+Each task can carry a **role** (`coordinator`, `analyst`, `architect`, `developer`, `auditor`) that defines what the agent may do (**capabilities**) and where it may write (**scope**).
+
+- The role is chosen when creating a task with `+`; press `R` to change it on an existing task.
+- When a task with a role is dispatched to **Claude Code** in a new thread, the role is enforced by Claude Code itself (`--settings` permissions, `--append-system-prompt`, `--permission-mode dontAsk`). Writes outside the scope and unallowed commands are denied.
+- Other providers (and already-running sessions) receive the role in the prompt only; a warning reminds you it is not enforced.
+
+Roles are configured per project in `.nvmoon/agents.json` (merged over the defaults):
+
+```json
+{
+  "enforcement": "strict",
+  "test_commands": ["npm test"],
+  "roles": {
+    "analyst":   { "capabilities": ["read", "edit", "test"], "scope": ["src/services/**", "tests/**"] },
+    "architect": { "capabilities": ["read", "create", "edit"], "scope": ["src/interfaces/**", "config/**"] }
+  }
+}
+```
+
+- `enforcement`: `strict` denies anything not allowed; `ask` lets Claude Code prompt you instead.
+- `test_commands`: commands allowed for roles with `test` but without `execute` (the task's verification command is added automatically).
+- Capabilities: `read`, `create`, `edit`, `delete`, `execute`, `test`, `git`, `review`. Without `git`, commits, pushes and branch changes are denied.
+
+**Which role is running?** Agent tabs show a role badge (`[dev] Fix login`), and the right side of the agent winbar shows the selected session's role, scope and enforcement (`󰀄 Analista · src/services/** · strict`). `(no aplicado)` means the provider received the role in the prompt only; `sin rol` means no restrictions.
+
+| Command / Key | Description |
+|---------|-------------|
+| `space a R` / `:AgentRoles` | List roles; pick one to open it in `agents.json`, or create a new one |
+| `space a N` / `:AgentRoleNew` | Wizard: id, title, description, capabilities, scope → saved to `agents.json` |
+| `:AgentRolesInit` | Create (or open) `.nvmoon/agents.json` in the current project |
+| `:AgentRoleArgs [role]` | Show the Claude Code flags generated for a role |
+
 ### GitHub Issues Integration
 
 The Tasks Panel also displays open GitHub issues for the selected project's `origin` branch, letting you track and manage remote issues alongside local tasks.
@@ -591,6 +625,31 @@ The agent panel (opened via `space a p`) shows a persistent **Providers** tab an
 - While `Tab` is held, numbers appear on each tab — press a number to jump directly to that tab.
 - `Ctrl-g` returns to the Providers tab without stopping the current agent.
 - `<CR>` opens the selected tab.
+
+### Handoffs (thread summaries)
+
+A **handoff** compresses a thread into a structured summary (Objetivo, Estado actual, Decisiones, Archivos, Pendiente, Advertencias) so another thread — any provider — can continue the work without the full transcript.
+
+**Pass context between threads, any provider → any provider:**
+
+| Key / Command | Description |
+|---------------|-------------|
+| `Alt-h` (inside any agent terminal) | Pass **this** thread's context to another thread |
+| `space a h` / `:AgentTransfer` | Same, from anywhere: uses the active session (or lets you pick a thread) |
+| `S` (Threads view, on a thread) | Same, with the thread under the cursor as source |
+
+Flow: source thread → pick target (**an open session** of any provider, **a new thread** of any provider, or just save) → optional instruction → the thread is summarized (or its saved summary reused) → delivered. Open sessions receive it as a pasted message; new threads start with it as their first prompt. Fresh sessions that don't know their thread id yet are matched to the newest saved thread of the same provider and project.
+
+| Key / Command | Description |
+|---------------|-------------|
+| `space a H` / `H` (Threads panel) | Browse the project's handoffs: continue in new thread, send to active session, edit, delete |
+| `:AgentHandoff` | Summarize the thread of the current agent terminal, or pick any saved thread |
+| `:AgentHandoffs` | Same as `H` |
+| `Ctrl-a` → **Handoffs** | Attach a handoff as `@Handoff:<title>` in the compose float |
+
+- Summaries are generated with `claude -p --model haiku --tools "" --no-session-persistence`: no tools, and the summarizer run does not appear as a thread. If it is unavailable or fails, the most recent part of the transcript is stored uncompressed (`method: raw`).
+- Long threads keep the first user message (the original goal) plus as many recent messages as fit.
+- Handoffs are stored per project in `.nvmoon/handoffs/<timestamp>-<title>.md`, with frontmatter pointing to the source thread. They are plain Markdown: edit them before handing them over if needed.
 
 ---
 

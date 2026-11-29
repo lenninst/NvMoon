@@ -82,6 +82,26 @@ return {
         desc = "Agents: refresh threads",
       },
       {
+        "<leader>ah",
+        function() require("lenn.agent-handoff").transfer() end,
+        desc = "Agents: pass context to another thread",
+      },
+      {
+        "<leader>aH",
+        function() require("lenn.agent-handoff").browse() end,
+        desc = "Agents: handoffs",
+      },
+      {
+        "<leader>aR",
+        function() require("lenn.agent-roles").browse() end,
+        desc = "Agents: roles",
+      },
+      {
+        "<leader>aN",
+        function() require("lenn.agent-roles").new_role() end,
+        desc = "Agents: new role",
+      },
+      {
         "<leader>am",
         open_market,
         desc = "Agents: open market",
