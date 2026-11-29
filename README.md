@@ -580,6 +580,32 @@ When several agents work on the same project at once, give each task the files i
 - **Files** (`F`, or the last prompt of `+`): globs relative to the project root, e.g. `lua/lenn/agent-roles.lua, tests/**`. On dispatch the agent's scope becomes the task files **narrowed to the role scope**: with Claude Code only those paths get `Edit(...)` permission, and every provider is told in the prompt which files are its own. Task globs outside the role scope are ignored with a warning; if none is left, the task is not dispatched. Without files the role scope applies unchanged.
 - **Dependencies** (`B`): pick the tasks that must be **completed** before this one (select a task to toggle it, `✓ Done` to finish). The task shows `after: …` while they are pending. Dispatching a blocked task asks whether to wait or launch anyway.
 
+### Task Worktrees
+
+Every task dispatched to a new thread runs in its **own git worktree and branch**, so agents working in parallel never share files:
+
+```
+~/.local/share/<nvim appname>/nvmoon-worktrees/<project>/<task-id>    branch nvmoon/<task-id>
+```
+
+- The worktree starts from the project's `HEAD`. If the main checkout has uncommitted changes you are warned first: the agent will not see them.
+- The agent tab stays in your project (tabs, roles and tasks use the project), but the agent process, `v` verification and the change review run in the worktree. Re-dispatching or `o` on the task resumes in the same worktree.
+- A new task can only be sent to a session already running in **its** worktree; other sessions work in a different checkout.
+- Threads that ran in a worktree are listed under their project.
+- `space a W` / `:AgentWorktrees` lists the worktrees of the project: open, copy path, or delete (worktree + branch).
+- Projects that are not git repositories (or have no commits yet) cannot dispatch tasks.
+
+Optional setup per project in `.nvmoon/agents.json`:
+
+```json
+"worktree": {
+  "setup": ["npm ci"],
+  "copy": [".env.local"]
+}
+```
+
+`setup` commands run in a new worktree before the agent starts; `copy` brings untracked files from the project (keep them gitignored so they are never committed).
+
 ### GitHub Issues Integration
 
 The Tasks Panel also displays open GitHub issues for the selected project's `origin` branch, letting you track and manage remote issues alongside local tasks.

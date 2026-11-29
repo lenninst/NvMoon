@@ -102,6 +102,11 @@ return {
         desc = "Agents: new role",
       },
       {
+        "<leader>aW",
+        function() require("lenn.agent-worktree").browse() end,
+        desc = "Agents: task worktrees",
+      },
+      {
         "<leader>am",
         open_market,
         desc = "Agents: open market",

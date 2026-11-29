@@ -99,6 +99,7 @@ function M.load(cwd)
   return {
     enforcement = user.enforcement == "ask" and "ask" or "strict",
     test_commands = type(user.test_commands) == "table" and user.test_commands or {},
+    worktree = type(user.worktree) == "table" and user.worktree or {}, -- { setup = {...}, copy = {...} }
     roles = roles,
   }
 end

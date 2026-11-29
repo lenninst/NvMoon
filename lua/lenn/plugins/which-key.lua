@@ -39,6 +39,7 @@ return {
         { "<leader>aH", desc = "Agents: handoffs" },
         { "<leader>aR", desc = "Agents: roles" },
         { "<leader>aN", desc = "Agents: new role" },
+        { "<leader>aW", desc = "Agents: task worktrees" },
         { "<leader>b", group = "Buffers" },
         { "<leader>d", group = "Debug" },
         { "<leader>e", group = "Explorer" },

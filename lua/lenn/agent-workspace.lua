@@ -1841,6 +1841,15 @@ collect_threads = function(cb)
   end
   collect_opencode(function(items)
     vim.list_extend(all_threads, items)
+    -- Threads that ran in a task worktree belong to the worktree's project:
+    -- `cwd` becomes the project, `run_cwd` keeps where the agent really ran.
+    local worktree = require("lenn.agent-worktree")
+    for _, thread in ipairs(all_threads) do
+      if thread.cwd and worktree.is_worktree(thread.cwd) then
+        thread.run_cwd = thread.cwd
+        thread.cwd = worktree.project_of(thread.cwd)
+      end
+    end
     table.sort(all_threads, function(a, b) return (a.updated or 0) > (b.updated or 0) end)
     cb(all_threads)
   end)
@@ -2121,7 +2130,7 @@ end
 -- Count changed files for a session using its change_snapshot
 local function count_changed_files(session)
   if not session or not session.change_snapshot then return 0 end
-  local now = project_file_stats(session.cwd)
+  local now = project_file_stats(session.run_cwd or session.cwd)
   local count = 0
   for path in pairs(now) do
     local before = session.change_snapshot[path]
@@ -3142,16 +3151,18 @@ local function open_task_thread()
     vim.notify("Assign this task to an agent first with >", vim.log.levels.INFO)
     return
   end
+  local context = { task_id = task.id, task_title = task.title, tab_id = "task:" .. task.id,
+    run_cwd = task_run_cwd(task) }
   if not task.thread.id then
     if task.thread.provider == "Claude Code" then
-      M.launch_provider("Claude Code", "resume-picker", entry.cwd)
+      M.launch_provider("Claude Code", "resume-picker", entry.cwd, false, nil, context)
       return
     end
     vim.notify("The agent thread is starting; refresh shortly and try again", vim.log.levels.INFO)
     return
   end
   current_thread_id = task.thread.id
-  M.launch_provider(task.thread.provider, task.thread.id, entry.cwd)
+  M.launch_provider(task.thread.provider, task.thread.id, entry.cwd, false, nil, context)
 end
 
 local function verify_task()
@@ -3184,7 +3195,7 @@ local function verify_task()
     local shell = vim.o.shell or "sh"
     local shell_flag = vim.o.shellcmdflag or "-c"
     local job = vim.fn.jobstart({ shell, shell_flag, command }, {
-      cwd = entry.cwd,
+      cwd = task_run_cwd(task) or entry.cwd,
       stdout_buffered = true,
       stderr_buffered = true,
       on_stdout = function(_, data) if data then vim.list_extend(output, data) end end,
@@ -3215,17 +3226,65 @@ local function verify_task()
   end)
 end
 
-local function link_new_task_thread(cwd, task, provider_name, previous_threads, launched_session)
+--- Directory a task's agent runs in: its worktree while it exists, else nil.
+local function task_run_cwd(task)
+  local wt = task and task.worktree
+  if wt and wt.path and vim.fn.isdirectory(wt.path) == 1 then return wt.path end
+  return nil
+end
+
+--- Create (or reuse) the worktree of a task, then cb(wt). Warns first when the
+--- main checkout has uncommitted changes, since the worktree starts from HEAD.
+local function prepare_task_worktree(cwd, task, cb)
+  local worktree = require("lenn.agent-worktree")
+  local function create()
+    local wt, err = worktree.create(cwd, task.id)
+    if not wt then
+      vim.notify("Could not create the task worktree: " .. tostring(err), vim.log.levels.ERROR)
+      return
+    end
+    if wt.reused then
+      if task.worktree and task.worktree.base then wt.base = task.worktree.base end
+      return cb(wt)
+    end
+    vim.notify("Worktree " .. wt.branch .. " → " .. vim.fn.fnamemodify(wt.path, ":~"), vim.log.levels.INFO)
+    worktree.prepare(cwd, wt, function(ok, setup_err)
+      if not ok then
+        vim.notify("Worktree setup failed, the agent starts anyway: " .. tostring(setup_err), vim.log.levels.WARN)
+      end
+      cb(wt)
+    end)
+  end
+  if task.worktree and worktree.exists(cwd, task.worktree.path) then return create() end
+  local dirty = worktree.dirty_files(cwd)
+  if #dirty == 0 then return create() end
+  vim.ui.select({ "Continuar sin esos cambios", "Cancelar" }, {
+    prompt = string.format("%s tiene %d cambio%s sin commit; el worktree parte de HEAD y el agente no los verá:",
+      project_name(cwd), #dirty, #dirty == 1 and "" or "s"),
+  }, function(choice)
+    if choice and choice:match("^Continuar") then create() end
+  end)
+end
+
+local function same_dir(a, b)
+  if not a or not b then return false end
+  local function n(path) return (vim.fn.fnamemodify(path, ":p"):gsub("/+$", "")) end
+  return n(a) == n(b)
+end
+
+--- thread_cwd: where the agent runs (the task worktree); defaults to the project.
+local function link_new_task_thread(cwd, task, provider_name, previous_threads, launched_session, thread_cwd)
+  thread_cwd = thread_cwd or cwd
   local known = {}
   for _, thread in ipairs(previous_threads) do
-    if thread.provider == provider_name and thread.cwd == cwd and thread.id then known[thread.id] = true end
+    if thread.provider == provider_name and same_dir(thread.run_cwd or thread.cwd, thread_cwd) and thread.id then known[thread.id] = true end
   end
   local attempts = 0
   local function find_thread()
     attempts = attempts + 1
     collect_threads(function(threads)
       for _, thread in ipairs(threads) do
-        if thread.id and thread.provider == provider_name and thread.cwd == cwd and not known[thread.id] then
+        if thread.id and thread.provider == provider_name and same_dir(thread.run_cwd or thread.cwd, thread_cwd) and not known[thread.id] then
           if launched_session then
             launched_session.thread_id = thread.id
             launched_session.tab_id = "task:" .. task.id
@@ -3234,7 +3293,7 @@ local function link_new_task_thread(cwd, task, provider_name, previous_threads, 
             end
           end
           require("lenn.agent-tasks").update_local(cwd, task.id, {
-            thread = { provider = provider_name, id = thread.id, cwd = cwd, linked_at = os.time() },
+            thread = { provider = provider_name, id = thread.id, cwd = cwd, run_cwd = thread_cwd, linked_at = os.time() },
           })
           refresh_tasks(cwd)
           render_agent_tabs()
@@ -3327,7 +3386,11 @@ local function dispatch_entry(entry)
 
   -- Build options: active sessions first, then "New thread..."
   local options = {}
-  local runningSessions = get_running_project_sessions()
+  -- Only a session already running in this task's worktree can take the task:
+  -- any other session works in a different checkout.
+  local task_key = entry.kind == "local" and task.id or ("github-" .. tostring(task.number))
+  local runningSessions = vim.tbl_filter(function(sess) return sess.task_id == task_key end,
+    get_running_project_sessions())
   for _, sess in ipairs(runningSessions) do
     local statusIcon = sess.running and nf.play or nf.circle
     local label = string.format("%s %s — %s", statusIcon, sess.provider or "Agent", sess.task_title or sess.name or "Session")
@@ -3365,31 +3428,37 @@ local function dispatch_entry(entry)
         vim.notify("Could not save this task", vim.log.levels.ERROR)
         return
       end
-      require("lenn.agent-tasks").update_local(entry.cwd, tracked.id, {
-        status = "in_progress",
-        thread = { provider = provider.name, cwd = entry.cwd, started_at = os.time() },
-      })
-      refresh_tasks(entry.cwd)
-      -- Switch to full mode so the agent terminal appears in the proper panel
-      if current_workspace_mode ~= "full" then
-        M.set_mode("full")
-      elseif not panels_visible then
-        open_panels()
-      end
-      collect_threads(function(previous_threads)
-        launch_in_project(provider.name, entry.cwd, prompt_for(provider.name), function()
-          local launched_session = current_term
-          link_new_task_thread(entry.cwd, tracked, provider.name, previous_threads, launched_session)
-          render_agent_panel()
-        end, {
-          task_id = tracked.id,
-          task_title = title,
-          tab_id = "task:" .. tracked.id,
-          change_snapshot = project_file_stats(entry.cwd),
-          role = role_name,
-          scope = scope,
-          test_commands = { task.verification_command },
+      prepare_task_worktree(entry.cwd, tracked, function(wt)
+        require("lenn.agent-tasks").update_local(entry.cwd, tracked.id, {
+          status = "in_progress",
+          worktree = { path = wt.path, branch = wt.branch, base = wt.base, base_branch = wt.base_branch },
+          thread = { provider = provider.name, cwd = entry.cwd, run_cwd = wt.path, started_at = os.time() },
         })
+        refresh_tasks(entry.cwd)
+        prompt = prompt .. "\n\nYou are working in an isolated git worktree (branch " .. wt.branch
+          .. "). Do not commit, switch branches or touch the main checkout: NvMoon commits and integrates this branch."
+        -- Switch to full mode so the agent terminal appears in the proper panel
+        if current_workspace_mode ~= "full" then
+          M.set_mode("full")
+        elseif not panels_visible then
+          open_panels()
+        end
+        collect_threads(function(previous_threads)
+          launch_in_project(provider.name, entry.cwd, prompt_for(provider.name), function()
+            local launched_session = current_term
+            link_new_task_thread(entry.cwd, tracked, provider.name, previous_threads, launched_session, wt.path)
+            render_agent_panel()
+          end, {
+            task_id = tracked.id,
+            task_title = title,
+            tab_id = "task:" .. tracked.id,
+            run_cwd = wt.path,
+            change_snapshot = project_file_stats(wt.path),
+            role = role_name,
+            scope = scope,
+            test_commands = { task.verification_command },
+          })
+        end)
       end)
     end
   end)
@@ -4285,6 +4354,8 @@ function M.open_thread()
   local thread = thread_row_map[row]
   if not thread then return end
   current_thread_id = thread.id
+  -- A thread from a task worktree resumes there (its project stays the cwd).
+  local run_context = thread.run_cwd and { run_cwd = thread.run_cwd } or nil
 
   -- Change directory to the thread's project if different
   local changed_dir = false
@@ -4309,10 +4380,10 @@ function M.open_thread()
     if changed_dir then
       -- Give NeoTree one more cycle to finish its own scheduled updates
       vim.schedule(function()
-        M.launch_provider(thread.provider, thread.id, thread.cwd)
+        M.launch_provider(thread.provider, thread.id, thread.cwd, false, nil, run_context)
       end)
     else
-      M.launch_provider(thread.provider, thread.id, thread.cwd)
+      M.launch_provider(thread.provider, thread.id, thread.cwd, false, nil, run_context)
     end
   end)
 end
@@ -4355,14 +4426,15 @@ end
 
 open_task_changes = function(session)
   if not session.change_snapshot then return end
-  local now = project_file_stats(session.cwd)
+  local run_cwd = session.run_cwd or session.cwd
+  local now = project_file_stats(run_cwd)
   local changed = {}
   local uv = vim.uv or vim.loop
   for path, stat in pairs(now) do
     local before = session.change_snapshot[path]
     if not before or before.size ~= stat.size
       or before.mtime_sec ~= stat.mtime_sec or before.mtime_nsec ~= stat.mtime_nsec then
-      local full_path = vim.fn.fnamemodify(session.cwd .. "/" .. path, ":p")
+      local full_path = vim.fn.fnamemodify(run_cwd .. "/" .. path, ":p")
       local current_stat = uv.fs_stat(full_path)
       if current_stat and current_stat.type == "file" then
         table.insert(changed, { path = full_path, mtime = current_stat.mtime.sec,
@@ -4498,6 +4570,7 @@ local function get_agent_tabs()
         provider = task.thread.provider,
         thread_id = task.thread.id,
         role = task.role,
+        run_cwd = task_run_cwd(task),
       }
     end
   end
@@ -4743,7 +4816,7 @@ select_agent_tab = function(id)
     if not tab.thread_id then
       if tab.provider == "Claude Code" then
         M.launch_provider(tab.provider, "resume-picker", tab.cwd, false, nil, {
-          task_id = tab.task.id, task_title = tab.label, tab_id = id,
+          task_id = tab.task.id, task_title = tab.label, tab_id = id, run_cwd = tab.run_cwd,
         })
         return
       end
@@ -4752,7 +4825,7 @@ select_agent_tab = function(id)
       return
     end
     M.launch_provider(tab.provider, tab.thread_id, tab.cwd, false, nil, {
-      task_id = tab.task.id, task_title = tab.label, tab_id = id,
+      task_id = tab.task.id, task_title = tab.label, tab_id = id, run_cwd = tab.run_cwd,
     })
     if current_term then
       current_term.task_id = tab.task.id
@@ -5112,6 +5185,10 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       cmd = cmd .. " " .. thread_id
     end
   end
+  -- Where the agent process runs: the task worktree, or the project itself.
+  -- project_cwd still decides tabs, config and task storage.
+  local run_cwd = (session_context and session_context.run_cwd) or project_cwd
+
   -- Role permissions (lenn.agent-roles): translated into provider flags.
   local role_name = session_context and session_context.role
   local role_args = ""
@@ -5158,6 +5235,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       name = provider_name .. " · " .. project_name(project_cwd),
       provider = provider_name,
       cwd = project_cwd,
+      run_cwd = run_cwd,
       thread_id = thread_id,
       task_id = session_context and session_context.task_id,
       task_title = session_context and session_context.task_title,
@@ -5176,7 +5254,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     vim.b[term_buf].agent_task_title = session.task_title
     vim.b[term_buf].agent_role = session.role
     local job = vim.fn.termopen({ shell, shell_arg, cmd }, {
-      cwd = project_cwd,
+      cwd = run_cwd,
       on_exit = function(_, code)
         session.running = false
         session.exit_code = code
@@ -5260,6 +5338,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       name = provider_name .. " · " .. project_name(project_cwd),
       provider = provider_name,
       cwd = project_cwd,
+      run_cwd = run_cwd,
       thread_id = thread_id,
       task_id = session_context and session_context.task_id,
       task_title = session_context and session_context.task_title,
@@ -5278,7 +5357,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     vim.b[term_buf].agent_task_title = session.task_title
     vim.b[term_buf].agent_role = session.role
     local job = vim.fn.termopen({ shell, shell_arg, cmd }, {
-      cwd = project_cwd,
+      cwd = run_cwd,
       on_exit = function(_, code)
         session.running = false
         session.exit_code = code
@@ -5368,7 +5447,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
   current_term = Terminal:new({
     display_name = display_name,
     cmd = cmd,
-    dir = project_cwd,
+    dir = run_cwd,
     direction = "vertical",
     size = math.max(40, math.floor(vim.o.columns * 0.35)),
     hidden = true,
@@ -5389,6 +5468,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     current_term.task_id = session_context and session_context.task_id
     current_term.task_title = session_context and session_context.task_title
     current_term.change_snapshot = session_context and session_context.change_snapshot
+    current_term.run_cwd = run_cwd
     current_term.tab_id = (session_context and session_context.tab_id) or ("session:" .. tostring(bufnr))
     vim.b[bufnr].agent_thread_id = thread_id
     vim.b[bufnr].agent_task_id = current_term.task_id
@@ -5397,7 +5477,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     vim.b[bufnr].agent_role = role_name
     selected_agent_tab = current_term.tab_id
     if current_term.task_id and current_term.change_snapshot then
-      local review_context = { cwd = project_cwd, change_snapshot = current_term.change_snapshot }
+      local review_context = { cwd = project_cwd, run_cwd = run_cwd, change_snapshot = current_term.change_snapshot }
       vim.api.nvim_create_autocmd("TermClose", {
         buffer = bufnr,
         once = true,
@@ -5826,6 +5906,71 @@ end
 
 function M._is_left_open()
   return is_open()
+end
+
+local function win_visible(win)
+  return win ~= nil and vim.api.nvim_win_is_valid(win)
+end
+
+function M.is_threads_open()
+  return win_visible(threads_win)
+end
+
+function M.is_agent_open()
+  return win_visible(agent_win)
+end
+
+-- Toggle only the Agent panel, independent of the Threads panel.
+-- Opens between the Threads panel (if any) and the code windows.
+function M.toggle_agent_only()
+  calculate_panel_widths()
+
+  if win_visible(agent_win) then
+    local buf = vim.api.nvim_win_get_buf(agent_win)
+    if vim.api.nvim_buf_is_valid(buf) and vim.b[buf].agent_panel then
+      saved_agent_term_buf = buf
+    end
+    -- Never leave the explorer/panels as the only windows
+    if not find_editor_window() then
+      open_center_window(nil)
+    end
+    pcall(vim.api.nvim_win_close, agent_win, true)
+    agent_win = nil
+    panels_visible = win_visible(threads_win)
+    return
+  end
+
+  local orig_win = vim.api.nvim_get_current_win()
+
+  -- Leftmost non-panel window: splitting left of it lands right of Threads
+  local base_win, base_col = nil, math.huge
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local config = vim.api.nvim_win_get_config(win)
+    if config.relative == "" and not is_workspace_panel(win) then
+      local col = vim.api.nvim_win_get_position(win)[2]
+      if col < base_col then
+        base_col, base_win = col, win
+      end
+    end
+  end
+  base_win = base_win or find_editor_window(orig_win) or orig_win
+
+  vim.api.nvim_set_current_win(base_win)
+  vim.cmd("leftabove vsplit")
+  agent_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(agent_win, M.ensure_agent_buf())
+  vim.api.nvim_win_set_width(agent_win, agent_width)
+  vim.wo[agent_win].winfixwidth = true
+  apply_agent_style(agent_win)
+  restore_agent_term_buf()
+  render_agent_panel()
+  close_duplicate_agent_windows(agent_win)
+  panels_visible = true
+
+  if vim.api.nvim_win_is_valid(orig_win) then
+    vim.api.nvim_set_current_win(orig_win)
+  end
+  vim.schedule(resize_panels)
 end
 
 -- Create commands for Edgy compatibility (in case Edgy tries to call them)
