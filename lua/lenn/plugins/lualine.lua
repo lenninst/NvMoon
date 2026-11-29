@@ -12,6 +12,8 @@ return {
         warn = nf.lualine_warn,
         diff = nf.diff_modified,
         outline = nf.lualine_outline,
+        threads = nf.thread,
+        agents = nf.agent,
       }
 
       local palette = {}
@@ -198,19 +200,52 @@ return {
         }
       end
 
-      local section_a = {
+      -- Explorer toggle + views: right side of the bar
+      local explorer_section = {
         {
           function()
             return ICON.explorer
           end,
           color = { fg = palette.faint, bg = "none" },
-          padding = { left = 2, right = 1 },
+          padding = { left = 1, right = 1 },
           on_click = function()
             vim.cmd("Neotree toggle")
           end,
         },
       }
-      vim.list_extend(section_a, explorer_views)
+      vim.list_extend(explorer_section, explorer_views)
+      explorer_section[#explorer_section].padding = { left = 0, right = 2 }
+
+      -- Agent panels toggles: left side of the bar (highlighted while open)
+      local function ws()
+        local ok, mod = pcall(require, "lenn.agent-workspace")
+        return ok and mod or nil
+      end
+
+      local function panel_toggle(icon, is_open, toggle, padding)
+        return {
+          function()
+            return icon
+          end,
+          color = function()
+            local mod = ws()
+            local open = mod and mod[is_open] and mod[is_open]()
+            return { fg = open and palette.accent or palette.faint, bg = "none" }
+          end,
+          padding = padding,
+          on_click = function()
+            local mod = ws()
+            if mod then
+              mod[toggle]()
+            end
+          end,
+        }
+      end
+
+      local section_a = {
+        panel_toggle(ICON.threads, "is_threads_open", "toggle_threads_only", { left = 2, right = 1 }),
+        panel_toggle(ICON.agents, "is_agent_open", "toggle_agent_only", { left = 0, right = 1 }),
+      }
 
       require("lualine").setup({
         options = {
@@ -336,11 +371,12 @@ return {
                 return ICON.outline
               end,
               color = { fg = palette.faint },
-              padding = { left = 1, right = 2 },
+              padding = { left = 1, right = 1 },
               on_click = function()
                 vim.cmd("AerialToggle")
               end,
             },
+            unpack(explorer_section),
           },
           lualine_y = {},
           lualine_z = {},

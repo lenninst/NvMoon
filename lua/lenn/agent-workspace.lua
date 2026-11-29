@@ -89,8 +89,8 @@ local panels_visible = false
 --              column between the code buffers and the explorer.
 --   "full"   — All panels visible: threads+skills+keymaps+agent + explorer.
 --              This is the default complete layout.
---   "plan"   — Requirements panel takes priority + agent panel for ideas.
---              Task panel visible. No code buffers focus.
+--   "plan"   — Plan panel (project spec + linked sources) takes priority +
+--              agent panel for turning ideas into tasks. No code buffers.
 
 local current_workspace_mode = "full"  -- default mode
 
@@ -113,7 +113,7 @@ local workspace_modes = {
   plan = {
     name = "Plan",
     icon = nf.mode_plan,
-    desc = "Requirements + tasks + agent for ideas",
+    desc = "Plan (spec + sources) + agent for ideas",
   },
 }
 
@@ -121,9 +121,11 @@ local workspace_modes = {
 local req_win = nil
 local req_buf = nil
 
--- Planner panel window reference (only shown in "plan" mode)
-local planner_win = nil
-local planner_buf = nil
+
+-- Shell terminal below the editor (only in "full" mode). The buffer and its
+-- job survive mode switches; only the window is closed.
+local shell_win = nil
+local shell_buf = nil
 
 -- Agent window inside explorer for "edit" mode (agent panel within NeoTree area)
 local agent_explorer_win = nil
@@ -149,7 +151,6 @@ local is_workspace_panel
 local apply_agent_style
 local apply_neo_tree_style
 local create_agent_split_in_explorer
-local create_planner_file
 local restore_agent_term_buf
 local resize_panels
 local calculate_panel_widths
@@ -256,147 +257,28 @@ end
 local function close_requirements_panel()
   if req_win and vim.api.nvim_win_is_valid(req_win) then
     pcall(vim.api.nvim_win_close, req_win, true)
-    req_win = nil
   end
-  -- Don't delete req_buf if it was created by requirements-panel module
+  req_win = nil
+  -- The Plan panel keeps its buffer (bufhidden=hide); only the window goes
+  pcall(function() require("lenn.plan-panel").close() end)
 end
 
--- Close the planner panel (only shown in "plan" mode)
-local function close_planner_panel()
-  if planner_win and vim.api.nvim_win_is_valid(planner_win) then
-    pcall(vim.api.nvim_win_close, planner_win, true)
-    planner_win = nil
-  end
-  if planner_buf and vim.api.nvim_buf_is_valid(planner_buf) then
-    pcall(vim.api.nvim_buf_delete, planner_buf, { force = true })
-    planner_buf = nil
-  end
+local function shell_alive(buf)
+  if not (buf and vim.api.nvim_buf_is_valid(buf)) then return false end
+  local job = vim.b[buf].terminal_job_id
+  return job and vim.fn.jobwait({ job }, 0)[1] == -1
 end
 
--- Create the planner panel buffer content
-local function create_planner_buf()
-  if planner_buf and vim.api.nvim_buf_is_valid(planner_buf) then
-    return planner_buf
-  end
+-- Open the shell terminal below the code buffers (full mode bottom row)
+local function open_shell_panel()
+  if shell_win and vim.api.nvim_win_is_valid(shell_win) then return end
 
-  planner_buf = vim.api.nvim_create_buf(false, true)
-  local lines = {
-    "  ╔══════════════════════════════════════════════════════════╗",
-    "  ║                    PLANNER                               ║",
-    "  ║  Create a planning document for your project             ║",
-    "  ╚══════════════════════════════════════════════════════════╝",
-    "",
-    "  Select an option:",
-    "    1. Create planner in Markdown format (.md)",
-    "    2. Create planner in Norg format (.norg)",
-    "    q. Close panel",
-    "",
-    "  Keymaps:",
-    "    <CR> on line · Execute selection",
-    "    q · Close panel",
-  }
-  vim.api.nvim_buf_set_lines(planner_buf, 0, -1, true, lines)
-  vim.api.nvim_buf_set_option(planner_buf, "modifiable", false)
-  vim.api.nvim_buf_set_option(planner_buf, "buftype", "nofile")
-  vim.api.nvim_buf_set_option(planner_buf, "bufhidden", "wipe")
-  vim.api.nvim_buf_set_option(planner_buf, "swapfile", false)
-
-  -- Set up keymaps for the planner panel
-  vim.keymap.set("n", "<CR>", function()
-    local line = vim.api.nvim_get_current_line()
-    if line:find("1%.") then
-      create_planner_file("md")
-    elseif line:find("2%.") then
-      create_planner_file("norg")
-    end
-  end, { buffer = planner_buf, silent = true })
-
-  vim.keymap.set("n", "q", function()
-    close_planner_panel()
-  end, { buffer = planner_buf, silent = true })
-
-  return planner_buf
-end
-
--- Create a planner file in the specified format
-create_planner_file = function(format)
-  local project_name = vim.fn.input("Project name [project]: ")
-  if not project_name or project_name == "" then project_name = "project" end
-  project_name = vim.fn.trim(project_name)
-
-  local planner_dir = vim.fn.expand("~/requirements/planners")
-  if vim.fn.isdirectory(planner_dir) == 0 then
-    vim.fn.mkdir(planner_dir, "p")
-  end
-
-  local filename = project_name .. "-planner"
-  local filepath = planner_dir .. "/" .. filename .. "." .. format
-
-  if format == "norg" then
-    local content = {
-      "= " .. project_name .. " Planner",
-      "",
-      "* Status:: draft",
-      "* Created:: " .. os.date("%Y-%m-%d"),
-      "",
-      "== Project Overview",
-      "",
-      "== Goals",
-      "",
-      "== Scope",
-      "",
-      "== Milestones",
-      "",
-      "== Risks",
-      "",
-      "== Resources",
-      "",
-      "== Timeline",
-    }
-    vim.fn.writefile(content, filepath)
-  else
-    local content = {
-      "# " .. project_name .. " Planner",
-      "",
-      "## Project Overview",
-      "",
-      "## Goals",
-      "",
-      "## Scope",
-      "",
-      "## Milestones",
-      "",
-      "## Risks",
-      "",
-      "## Resources",
-      "",
-      "## Timeline",
-    }
-    vim.fn.writefile(content, filepath)
-  end
-
-  vim.notify("Created planner: " .. filepath, vim.log.levels.INFO)
-  -- Open the created file
-  vim.cmd("edit " .. filepath)
-end
-
--- Open the planner panel
--- When horizontal=true (full mode), open as a horizontal split below buffers.
--- When horizontal=false (plan mode), open as a vertical split on the side.
-local function open_planner_panel(horizontal)
-  if planner_win and vim.api.nvim_win_is_valid(planner_win) then
-    return
-  end
-
-  local buf = create_planner_buf()
   local focus_win = vim.api.nvim_get_current_win()
-
-  -- Split from a code window: the first listed window may be NeoTree or a
-  -- floating/terminal window, which leaves the planner as a full-height column.
+  -- Split from a code window so the terminal sits under the buffers only
   local base_win = find_editor_window(focus_win)
   if not base_win then
     for _, win in ipairs(vim.api.nvim_list_wins()) do
-      if not is_workspace_panel(win) and win ~= req_win
+      if not is_workspace_panel(win)
         and vim.api.nvim_win_get_config(win).relative == ""
         and vim.bo[vim.api.nvim_win_get_buf(win)].filetype ~= "neo-tree" then
         base_win = win
@@ -404,93 +286,50 @@ local function open_planner_panel(horizontal)
       end
     end
   end
-  base_win = base_win or focus_win
+  vim.api.nvim_set_current_win(base_win or focus_win)
+  vim.cmd("rightbelow split")
+  shell_win = vim.api.nvim_get_current_win()
 
-  vim.api.nvim_set_current_win(base_win)
-  if horizontal then
-    vim.cmd("rightbelow split")
-    planner_win = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(planner_win, buf)
-    vim.wo[planner_win].winfixheight = true
+  if shell_alive(shell_buf) then
+    vim.api.nvim_win_set_buf(shell_win, shell_buf)
   else
-    vim.cmd("rightbelow vsplit")
-    planner_win = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(planner_win, buf)
-    vim.wo[planner_win].winfixwidth = false
+    if shell_buf and vim.api.nvim_buf_is_valid(shell_buf) then
+      pcall(vim.api.nvim_buf_delete, shell_buf, { force = true })
+    end
+    shell_buf = vim.api.nvim_create_buf(false, false)
+    vim.api.nvim_win_set_buf(shell_win, shell_buf)
+    vim.fn.jobstart({ vim.o.shell }, { term = true, cwd = vim.fn.getcwd() })
+    vim.bo[shell_buf].bufhidden = "hide"
+    vim.b[shell_buf].workspace_shell = true
   end
-  vim.wo[planner_win].number = false
-  vim.wo[planner_win].relativenumber = false
-  vim.wo[planner_win].signcolumn = "no"
 
-  -- Restore focus
+  vim.wo[shell_win].winfixheight = true
+  vim.wo[shell_win].number = false
+  vim.wo[shell_win].relativenumber = false
+  vim.wo[shell_win].signcolumn = "no"
+
   if vim.api.nvim_win_is_valid(focus_win) then
     vim.api.nvim_set_current_win(focus_win)
   end
 end
 
-local function open_requirements_panel()
-  -- Use the requirements-panel module if available
-  local ok, rp = pcall(require, "lenn.requirements-panel")
-  if ok then
-    -- Check if there are any requirement files; if not, offer to create a default one
-    local req_dir = vim.fn.expand("~/requirements")
-    if vim.fn.isdirectory(req_dir) == 0 then
-      local answer = vim.fn.input("No requirements directory found. Create a default requirements document? (y/n): ")
-      if answer:lower() == "y" then
-        vim.fn.mkdir(req_dir, "p")
-        local format = vim.fn.input("Document format (md/norg) [md]: ")
-        if not format or format == "" then format = "md" end
-        format = format:lower()
-        if format ~= "md" and format ~= "norg" then format = "md" end
-
-        local filename = "requirements"
-        local filepath = req_dir .. "/" .. filename .. "." .. format
-
-        if format == "norg" then
-          local content = {
-            "= Requirements",
-            "",
-            "* Status:: draft",
-            "",
-            "== Functional Requirements",
-            "",
-            "== Non-Functional Requirements",
-            "",
-            "== Actors",
-            "",
-            "== Acceptance Criteria",
-            "",
-            "== References",
-          }
-          vim.fn.writefile(content, filepath)
-        else
-          local content = {
-            "# Requirements",
-            "",
-            "## Functional Requirements (RF)",
-            "",
-            "## Non-Functional Requirements (RNF)",
-            "",
-            "## Actors",
-            "",
-            "## Acceptance Criteria",
-            "",
-            "## References",
-          }
-          vim.fn.writefile(content, filepath)
-        end
-        vim.notify("Created default requirements: " .. filepath, vim.log.levels.INFO)
-      end
-    end
-
-    -- Open in split mode on the right side
-    pcall(function()
-      rp.open({ mode = "split" })
-      -- Track the window
-      req_win = rp.get_win()
-      req_buf = rp.get_buf()
-    end)
+-- Close the shell window but keep the terminal running for next time
+local function close_shell_panel()
+  if shell_win and vim.api.nvim_win_is_valid(shell_win) then
+    pcall(vim.api.nvim_win_close, shell_win, true)
   end
+  shell_win = nil
+end
+
+local function open_requirements_panel()
+  -- The per-project Plan panel (spec + linked sources); creates spec.md on first use
+  local ok, plan = pcall(require, "lenn.plan-panel")
+  if not ok then return end
+  pcall(function()
+    plan.open()
+    req_win = plan.get_win()
+    req_buf = plan.get_buf()
+  end)
 end
 
 -- Restore the saved agent terminal buffer into the current agent window.
@@ -683,11 +522,11 @@ local function workspace_layout_complete(mode)
   local required = ({
     agent = { threads_win, skills_win, keymaps_win, agent_win, find_neo_tree_win() },
     edit = { agent_explorer_win, find_neo_tree_win() },
-    full = { threads_win, skills_win, keymaps_win, agent_win, planner_win, find_neo_tree_win() },
-    plan = { req_win, planner_win, agent_win },
+    full = { threads_win, skills_win, keymaps_win, agent_win, shell_win, find_neo_tree_win() },
+    plan = { req_win, agent_win },
   })[mode] or {}
   -- `required` may contain nils (holes), so walk the expected count explicitly
-  local expected = ({ agent = 5, edit = 2, full = 6, plan = 3 })[mode] or 0
+  local expected = ({ agent = 5, edit = 2, full = 6, plan = 2 })[mode] or 0
   for i = 1, expected do
     if not ok(required[i]) then return false end
   end
@@ -743,19 +582,16 @@ local function apply_workspace_mode(mode, opts)
     restore_agent_term_buf()
     -- If a ToggleTerm agent terminal was running in edit mode, move it to the panel
     move_toggleterm_to_agent_win()
-    -- Show planner panel below buffers (horizontal split)
-    open_planner_panel(true)
+    -- Shell terminal below the code buffers
+    open_shell_panel()
     -- Explorer on the right, reopened if it was closed
     if not find_neo_tree_win() then
       pcall(vim.cmd, "Neotree show right")
     end
 
   elseif mode == "plan" then
-    -- Hide all editor buffers; only show requirements, planner, and agent panels
-    -- Open requirements panel
+    -- | Agent | Plan (spec + sources, expands) | Explorer |
     open_requirements_panel()
-    -- Open planner panel
-    open_planner_panel()
     -- Minimize all editor buffer windows
     minimize_editor_buffers()
     -- Open agent as a side panel (just the agent window)
@@ -776,7 +612,9 @@ local function apply_workspace_mode(mode, opts)
       ::continue::
     end
 
-    local base_win = leftmost_win or find_editor_window(focus_win) or focus_win
+    -- The agent goes immediately left of the Plan panel
+    local base_win = (req_win and vim.api.nvim_win_is_valid(req_win) and req_win)
+      or leftmost_win or find_editor_window(focus_win) or focus_win
     vim.api.nvim_set_current_win(base_win)
     vim.cmd("leftabove vsplit")
     agent_win = vim.api.nvim_get_current_win()
@@ -1122,7 +960,7 @@ local function set_fixed_height(win, height)
 end
 
 -- Single source of truth for panel sizes in every workspace mode.
--- Fixed-size panels are set first; the agent (agent mode) or the planner
+-- Fixed-size panels are set first; the agent (agent mode) or the Plan panel
 -- (plan mode) then takes the remaining columns.
 local apply_panel_sizes
 local base_cmdheight = nil
@@ -1152,8 +990,8 @@ resize_panels = function()
       vim.wo[win].winfixwidth = true
     end
   end
-  if visible_window(planner_win) and current_workspace_mode == "plan" then
-    vim.wo[planner_win].winfixwidth = false
+  if visible_window(req_win) and current_workspace_mode == "plan" then
+    vim.wo[req_win].winfixwidth = false
   end
   -- Safety net: never let a layout change leave a giant command line behind
   if vim.o.cmdheight > base_cmdheight then
@@ -1171,7 +1009,7 @@ apply_panel_sizes = function()
   for _, win in ipairs({ threads_win, skills_win, keymaps_win }) do
     set_fixed_width(win, threads_width)
   end
-  set_fixed_width(req_win, requirements_width)
+  if mode ~= "plan" then set_fixed_width(req_win, requirements_width) end
 
   if visible_window(agent_win) then
     local width = agent_width
@@ -1184,17 +1022,18 @@ apply_panel_sizes = function()
     set_fixed_width(agent_win, math.max(panel_limits.agent.floor, width))
   end
 
-  if visible_window(planner_win) then
-    if mode == "full" then
-      set_fixed_height(planner_win, clamp(vim.o.lines * 0.25, 8, 15)) -- honours minimize
-    else
-      -- Plan mode: the planner fills the columns left between its neighbours
-      local width = vim.o.columns - 1
-      for _, win in ipairs({ agent_win, req_win, neo_win }) do
-        if visible_window(win) then width = width - vim.api.nvim_win_get_width(win) - 1 end
-      end
-      pcall(vim.api.nvim_win_set_width, planner_win, math.max(20, width))
+  -- Full mode: the shell row below the buffers
+  if mode == "full" then
+    set_fixed_height(shell_win, clamp(vim.o.lines * 0.25, 8, 15)) -- honours minimize
+  end
+
+  -- Plan mode: the Plan panel fills the columns left between its neighbours
+  if mode == "plan" and visible_window(req_win) then
+    local width = vim.o.columns - 1
+    for _, win in ipairs({ agent_win, neo_win }) do
+      if visible_window(win) then width = width - vim.api.nvim_win_get_width(win) - 1 end
     end
+    pcall(vim.api.nvim_win_set_width, req_win, math.max(20, width))
   end
 
   -- Agent column next to the explorer in edit mode
@@ -1238,8 +1077,8 @@ local function window_title(win, buf)
     end
     return "Agent", nf.agent or nf.generic
   end
-  if win == planner_win then return "Planner", nf.task_list end
-  if win == req_win then return "Requirements", nf.task_criteria end
+  if win == shell_win then return "Terminal", nf.lualine_finder end
+  if win == req_win then return "Plan", nf.task_list end
   local ft = vim.bo[buf].filetype
   if ft == "neo-tree" then return "Explorer", nf.explorer_files end
   if vim.bo[buf].buftype == "terminal" then return "Terminal", nf.lualine_finder end
@@ -1434,7 +1273,7 @@ end
 local last_editor_win = nil
 
 is_workspace_panel = function(win)
-  return win == threads_win or win == skills_win or win == keymaps_win or win == agent_win or win == req_win or win == agent_explorer_win or win == planner_win
+  return win == threads_win or win == skills_win or win == keymaps_win or win == agent_win or win == req_win or win == agent_explorer_win or win == shell_win
 end
 
 local function is_editor_window(win)
@@ -4000,13 +3839,14 @@ schedule_threads_refresh = function(delay)
     if vim.fn.bufwinid(threads_buf) == -1 then return end
     collect_threads(function(threads)
       threads_data = threads
-      -- Keep the cursor on the same line after re-rendering
+      -- Keep the cursor line and scroll position after re-rendering
       local win = vim.fn.bufwinid(threads_buf)
-      local cursor = win ~= -1 and vim.api.nvim_win_get_cursor(win) or nil
+      local view = win ~= -1 and vim.api.nvim_win_call(win, vim.fn.winsaveview) or nil
       render_threads(threads)
-      if cursor and vim.api.nvim_win_is_valid(win) then
+      if view and vim.api.nvim_win_is_valid(win) then
         local last = vim.api.nvim_buf_line_count(threads_buf)
-        pcall(vim.api.nvim_win_set_cursor, win, { math.min(cursor[1], last), cursor[2] })
+        view.lnum = math.min(view.lnum, last)
+        vim.api.nvim_win_call(win, function() vim.fn.winrestview(view) end)
       end
     end)
   end, delay or 300)
@@ -4018,6 +3858,161 @@ vim.api.nvim_create_autocmd({ "TermClose", "FocusGained" }, {
   group = vim.api.nvim_create_augroup("LennAgentThreadsRefresh", { clear = true }),
   callback = function() schedule_threads_refresh(800) end,
 })
+
+-- Live refresh of the Threads panel, event driven:
+--   1. inotify (uv fs_event) on every provider's session directories. Linux
+--      watches are not recursive, so each directory gets its own watcher and
+--      the set is rebuilt when directories appear (new project / new day).
+--   2. A slow backup poll (fingerprint of file count + mtimes) in case a new
+--      directory was missed.
+--   3. Everything pauses while Neovim is unfocused; FocusGained refreshes.
+do
+local uv = vim.uv or vim.loop
+
+local BACKUP_MS = 15000 -- backup poll interval
+local THROTTLE_MS = 500 -- max one reload per burst of writes
+
+local function session_roots()
+  local claude = vim.env.CLAUDE_CONFIG_DIR or vim.fn.expand("~/.claude")
+  local codex = vim.env.CODEX_HOME or vim.fn.expand("~/.codex")
+  local kiro = vim.env.KIRO_HOME or vim.fn.expand("~/.kiro")
+  local junie = vim.env.JUNIE_HOME or vim.fn.expand("~/.junie")
+  local data_home = vim.env.XDG_DATA_HOME or vim.fn.expand("~/.local/share")
+  -- { dir, depth (levels of subdirs to watch), filename pattern that matters }
+  return {
+    { claude .. "/projects", 1, "%.jsonl$" },
+    { codex .. "/sessions", 4, "^rollout%-.*%.jsonl$" },
+    { kiro .. "/sessions", 2, "^session%.json$" },
+    { junie .. "/sessions", 0, "^index%.jsonl$" },
+    { data_home .. "/opencode", 0, "^opencode%.db" },
+  }
+end
+
+-- Directories to watch: each root plus its subdirectories down to `depth`
+local function wanted_dirs()
+  local dirs = {}
+  local function walk(dir, depth, pattern)
+    if not uv.fs_stat(dir) then return end
+    dirs[dir] = pattern
+    if depth <= 0 then return end
+    local handle = uv.fs_scandir(dir)
+    while handle do
+      local name, kind = uv.fs_scandir_next(handle)
+      if not name then break end
+      if kind == "directory" then walk(dir .. "/" .. name, depth - 1, pattern) end
+    end
+  end
+  for _, root in ipairs(session_roots()) do walk(root[1], root[2], root[3]) end
+  return dirs
+end
+
+local function session_fingerprint()
+  local n, newest = 0, 0
+  for dir, pattern in pairs(wanted_dirs()) do
+    local handle = uv.fs_scandir(dir)
+    while handle do
+      local name, kind = uv.fs_scandir_next(handle)
+      if not name then break end
+      if kind ~= "directory" and name:find(pattern) then
+        local st = uv.fs_stat(dir .. "/" .. name)
+        if st then
+          n = n + 1
+          newest = math.max(newest, st.mtime.sec * 1e9 + st.mtime.nsec)
+        end
+      end
+    end
+  end
+  return n .. ":" .. string.format("%.0f", newest)
+end
+
+local watchers = {} -- dir -> uv_fs_event
+local backup_timer = nil
+local throttle_timer = nil
+local last_fingerprint = nil
+local running = false
+local sync_watchers
+
+local function panel_visible()
+  return threads_buf and vim.api.nvim_buf_is_valid(threads_buf) and vim.fn.bufwinid(threads_buf) ~= -1
+end
+
+-- Throttled (not debounced): an agent writing every few ms still gets a
+-- reload every THROTTLE_MS instead of none until it stops.
+local function on_change(new_dir)
+  if throttle_timer then return end
+  throttle_timer = vim.defer_fn(function()
+    throttle_timer = nil
+    if new_dir then sync_watchers() end
+    if panel_visible() then
+      last_fingerprint = nil
+      schedule_threads_refresh(0)
+    end
+  end, THROTTLE_MS)
+end
+
+sync_watchers = function()
+  local wanted = wanted_dirs()
+  for dir, w in pairs(watchers) do
+    if not wanted[dir] then
+      w:stop()
+      w:close()
+      watchers[dir] = nil
+    end
+  end
+  for dir, pattern in pairs(wanted) do
+    if not watchers[dir] then
+      local w = uv.new_fs_event()
+      local ok = w and w:start(dir, {}, function(err, filename)
+        if err or not filename then return end
+        -- Session file touched -> reload; anything else may be a new subdir
+        local relevant = filename:find(pattern) ~= nil
+        local maybe_dir = not filename:find("%.")
+        if relevant or maybe_dir then
+          vim.schedule(function() on_change(maybe_dir and not relevant) end)
+        end
+      end)
+      if ok then watchers[dir] = w elseif w then w:close() end
+    end
+  end
+end
+
+local function stop_live_refresh()
+  running = false
+  for dir, w in pairs(watchers) do
+    w:stop()
+    w:close()
+    watchers[dir] = nil
+  end
+  if backup_timer then
+    backup_timer:stop()
+    backup_timer:close()
+    backup_timer = nil
+  end
+end
+
+local function start_live_refresh()
+  if running then return end
+  running = true
+  sync_watchers()
+  backup_timer = uv.new_timer()
+  backup_timer:start(BACKUP_MS, BACKUP_MS, vim.schedule_wrap(function()
+    if not panel_visible() then return end
+    local ok, fp = pcall(session_fingerprint)
+    if not ok then return end
+    if last_fingerprint and fp ~= last_fingerprint then
+      sync_watchers() -- a missed new directory is picked up here
+      schedule_threads_refresh(0)
+    end
+    last_fingerprint = fp
+  end))
+end
+
+local group = vim.api.nvim_create_augroup("LennAgentThreadsLive", { clear = true })
+vim.api.nvim_create_autocmd("FocusLost", { group = group, callback = stop_live_refresh })
+vim.api.nvim_create_autocmd("FocusGained", { group = group, callback = start_live_refresh })
+vim.api.nvim_create_autocmd("VimLeavePre", { group = group, callback = stop_live_refresh })
+start_live_refresh()
+end
 
 local function open_project_dir(dir)
   if vim.fn.isdirectory(dir) ~= 1 then return end
@@ -5741,7 +5736,7 @@ hide_panels = function()
   -- Clean up mode-specific elements (also preserves agent_explorer term buf)
   close_agent_in_explorer()
   close_requirements_panel()
-  close_planner_panel()
+  close_shell_panel()
   panels_visible = false
 end
 

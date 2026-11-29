@@ -1,3 +1,24 @@
+local M = {}
+
+local shells = {}
+
+--- Toggle the plain shell terminal for `direction`, created on first use.
+function M.toggle_shell(direction)
+  local term = shells[direction]
+  if not term or (term.bufnr and not vim.api.nvim_buf_is_valid(term.bufnr)) then
+    term = require("toggleterm.terminal").Terminal:new({
+      direction = direction,
+      hidden = true, -- keep it out of smart_toggle / :ToggleTerm counts
+      display_name = "shell " .. direction,
+      on_exit = function()
+        shells[direction] = nil
+      end,
+    })
+    shells[direction] = term
+  end
+  term:toggle()
+end
+
 return {
   {
     "akinsho/toggleterm.nvim",
@@ -27,20 +48,40 @@ return {
       auto_scroll = true,
     },
     keys = {
+      -- Dedicated terminals (one per direction). Never use toggleterm's
+      -- smart_toggle: agent panels are toggleterm terminals too, so it would
+      -- close/reopen those instead of showing a plain shell.
       {
-        "<leader>t",
-        function() require("toggleterm").toggle(nil, nil, nil) end,
+        "<leader>tt",
+        function() M.toggle_shell("float") end,
+        desc = "Terminal: toggle (float)",
+      },
+      {
+        "<C-\\>",
+        function() M.toggle_shell("float") end,
+        mode = { "n", "t" },
         desc = "Terminal: toggle (float)",
       },
       {
         "<leader>th",
-        function() require("toggleterm").toggle(nil, nil, { direction = "horizontal" }) end,
+        function() M.toggle_shell("horizontal") end,
         desc = "Terminal: toggle (horizontal split)",
       },
+      -- Vertical panel with several persistent terminals (lenn.term-panel)
       {
         "<leader>tv",
-        function() require("toggleterm").toggle(nil, nil, { direction = "vertical" }) end,
-        desc = "Terminal: toggle (vertical split)",
+        function() require("lenn.term-panel").toggle() end,
+        desc = "Terminal panel: toggle",
+      },
+      {
+        "<leader>tn",
+        function() require("lenn.term-panel").new() end,
+        desc = "Terminal panel: new terminal",
+      },
+      {
+        "<leader>tx",
+        function() require("lenn.term-panel").close_current() end,
+        desc = "Terminal panel: close current terminal",
       },
       {
         "<leader>cx",

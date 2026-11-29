@@ -61,6 +61,10 @@ return {
           follow_current_file = {
             enabled = true,
           },
+          -- Watch the OS for file changes (libuv fs_event) so files created,
+          -- deleted or renamed outside Neovim (agents, shell, git) show up at
+          -- once instead of only on the next manual refresh / buffer event.
+          use_libuv_file_watcher = true,
         },
         window = {
           width = 30,
