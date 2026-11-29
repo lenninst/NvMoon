@@ -595,6 +595,8 @@ Every task dispatched to a new thread runs in its **own git worktree and branch*
 - `space a W` / `:AgentWorktrees` lists the worktrees of the project: open, copy path, or delete (worktree + branch).
 - Projects that are not git repositories (or have no commits yet) cannot dispatch tasks.
 
+**When the agent finishes**, NvMoon commits everything it left in the worktree (`nvmoon: <task title>`, git hooks skipped, `worktree.copy` files excluded) and moves the task to **Ready to integrate**. The task shows its branch and how many files changed; files outside the task scope (task files ∩ role scope) are listed in red and reported with a warning. This happens when the agent session exits, when `v` verification passes, or on demand with `C` (commit now and mark ready, while the agent keeps running). A task with a worktree reaches **Completed** only after its branch is integrated. Tasks that depend on it stay blocked until then.
+
 Optional setup per project in `.nvmoon/agents.json`:
 
 ```json

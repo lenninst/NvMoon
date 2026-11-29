@@ -172,6 +172,35 @@ function M.prepare(cwd, wt, cb)
   step()
 end
 
+--- Commit everything the agent left in the worktree. `exclude` paths (the
+--- worktree.copy files) are never committed. Returns true, sha (nil when there
+--- was nothing to commit) or false, err.
+function M.commit(path, message, exclude)
+  local ok, _, err = git({ "add", "-A" }, path)
+  if not ok then return false, err end
+  for _, rel in ipairs(exclude or {}) do
+    git({ "reset", "-q", "--", rel }, path)
+  end
+  local has_staged = not git({ "diff", "--cached", "--quiet" }, path)
+  if not has_staged then return true, nil end
+  ok, _, err = git({ "commit", "-q", "--no-verify", "-m", message }, path)
+  if not ok then
+    -- No identity configured: commit as NvMoon rather than losing the work.
+    ok, _, err = git({ "-c", "user.name=NvMoon", "-c", "user.email=nvmoon@localhost",
+      "commit", "-q", "--no-verify", "-m", message }, path)
+    if not ok then return false, err end
+  end
+  local _, sha = git({ "rev-parse", "HEAD" }, path)
+  return true, sha
+end
+
+--- Files the worktree branch changed since `base` (committed work only).
+function M.changed_files(path, base)
+  local ok, out = git({ "diff", "--name-only", (base or "HEAD") .. "..HEAD" }, path)
+  if not ok or out == "" then return {} end
+  return vim.split(out, "\n", { plain = true })
+end
+
 --- Remove a worktree; opts.branch also deletes its branch (opts.force for unmerged work).
 function M.remove(cwd, path, opts)
   opts = opts or {}

@@ -33,6 +33,10 @@ local agent_tab_number_generation = 0
 local last_agent_tab_key_ms = 0
 local project_file_stats
 local open_task_changes
+-- Helpers grouped in tables: this chunk is close to Lua's 200-locals limit,
+-- so new functions go here instead of adding top-level locals.
+local task_ops = {}     -- tasks: worktrees, ownership, dependencies, dispatch
+local session_ops = {}  -- parallel agent sessions
 local active_threads_tab = "threads"
 local active_task_pill = "local"  -- pill tab inside Tasks: "local" or "github"
 local task_project_cwd = nil
@@ -979,6 +983,8 @@ local function setup_highlights()
   vim.api.nvim_set_hl(0, "AgentTaskInProgress", { fg = theme_fg("DiagnosticWarn", "#f9e2af"), bold = true })
   -- Completed: green/success — always bright
   vim.api.nvim_set_hl(0, "AgentTaskCompleted", { fg = theme_fg("DiagnosticOk", "#a6e3a1"), bold = true })
+  -- Ready to integrate: blue/info — committed in its worktree, waiting for the integrator
+  vim.api.nvim_set_hl(0, "AgentTaskReady", { fg = theme_fg("DiagnosticInfo", "#89b4fa"), bold = true })
   -- Failed: red/error — always bright
   vim.api.nvim_set_hl(0, "AgentTaskFailed", { fg = theme_fg("DiagnosticError", "#f38ba8"), bold = true })
   -- Archived: medium gray (readable, not invisible)
@@ -2803,6 +2809,7 @@ local function render_tasks()
     local categories = {
       { id = "pending", title = "Pending", icon = nf.task_pending, hl = "AgentTaskPending" },
       { id = "in_progress", title = "In progress", icon = nf.task_progress, hl = "AgentTaskInProgress" },
+      { id = "ready_to_integrate", title = "Ready to integrate", icon = nf.task_ready, hl = "AgentTaskReady" },
       { id = "completed", title = "Completed", icon = nf.task_done, hl = "AgentTaskCompleted" },
       { id = "failed", title = "Failed", icon = nf.task_failed, hl = "AgentTaskFailed" },
       { id = "archived", title = "Archived", icon = nf.task_archived, hl = "AgentTaskArchived" },
@@ -2861,6 +2868,15 @@ local function render_tasks()
           end
           if task.files and #task.files > 0 then
             table.insert(details, { nf.task_files, table.concat(task.files, " ") })
+          end
+          if task.worktree and task.worktree.branch and category.id ~= "completed" and category.id ~= "archived" then
+            local changed = task.changes and task.changes.files and #task.changes.files or 0
+            table.insert(details, { nf.task_branch, task.worktree.branch
+              .. (changed > 0 and string.format(" · %d file%s", changed, changed == 1 and "" or "s") or "") })
+          end
+          if task.changes and task.changes.out_of_scope then
+            table.insert(details, { nf.task_failed, "out of scope: " .. table.concat(task.changes.out_of_scope, " "),
+              "AgentTaskFailed" })
           end
           if task.depends_on and #task.depends_on > 0 then
             local names, blocked = {}, false
@@ -3070,7 +3086,7 @@ local function set_task_role()
 end
 
 --- F: files (globs) owned by the task under the cursor.
-local function set_task_files()
+function task_ops.set_files()
   local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
   if not entry or (entry.kind ~= "local" and entry.kind ~= "issue") then return end
   local tracked = get_tracked_task(entry)
@@ -3088,7 +3104,7 @@ local function set_task_files()
 end
 
 --- B: tasks that must be completed before the one under the cursor (toggle list).
-local function set_task_depends()
+function task_ops.set_depends()
   local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
   if not entry or (entry.kind ~= "local" and entry.kind ~= "issue") then return end
   local tasks = require("lenn.agent-tasks")
@@ -3152,7 +3168,7 @@ local function open_task_thread()
     return
   end
   local context = { task_id = task.id, task_title = task.title, tab_id = "task:" .. task.id,
-    run_cwd = task_run_cwd(task) }
+    run_cwd = task_ops.run_cwd(task) }
   if not task.thread.id then
     if task.thread.provider == "Claude Code" then
       M.launch_provider("Claude Code", "resume-picker", entry.cwd, false, nil, context)
@@ -3177,7 +3193,11 @@ local function verify_task()
       prompt = "Manual verification" .. criterion,
       format_item = function(item) return item end,
     }, function(choice)
-      if choice == "Completed" then set_task_status_for_id(entry.cwd, task.id, "completed")
+      if choice == "Completed" then
+        -- A task with a worktree is only completed once integrated.
+        if not (task.worktree and task_ops.finalize(entry.cwd, task.id, { force = true })) then
+          set_task_status_for_id(entry.cwd, task.id, "completed")
+        end
       elseif choice == "Failed" then set_task_status_for_id(entry.cwd, task.id, "failed") end
     end)
     return
@@ -3195,7 +3215,7 @@ local function verify_task()
     local shell = vim.o.shell or "sh"
     local shell_flag = vim.o.shellcmdflag or "-c"
     local job = vim.fn.jobstart({ shell, shell_flag, command }, {
-      cwd = task_run_cwd(task) or entry.cwd,
+      cwd = task_ops.run_cwd(task) or entry.cwd,
       stdout_buffered = true,
       stderr_buffered = true,
       on_stdout = function(_, data) if data then vim.list_extend(output, data) end end,
@@ -3215,6 +3235,8 @@ local function verify_task()
           refresh_tasks(entry.cwd)
           local result = code == 0 and "passed" or "failed"
           vim.notify("Task verification " .. result .. " (exit " .. tostring(code) .. ")")
+          -- A task with a worktree is only completed once its branch is integrated.
+          if code == 0 and task.worktree then task_ops.finalize(entry.cwd, task.id, { force = true }) end
         end)
       end,
     })
@@ -3227,7 +3249,7 @@ local function verify_task()
 end
 
 --- Directory a task's agent runs in: its worktree while it exists, else nil.
-local function task_run_cwd(task)
+function task_ops.run_cwd(task)
   local wt = task and task.worktree
   if wt and wt.path and vim.fn.isdirectory(wt.path) == 1 then return wt.path end
   return nil
@@ -3235,7 +3257,7 @@ end
 
 --- Create (or reuse) the worktree of a task, then cb(wt). Warns first when the
 --- main checkout has uncommitted changes, since the worktree starts from HEAD.
-local function prepare_task_worktree(cwd, task, cb)
+function task_ops.prepare(cwd, task, cb)
   local worktree = require("lenn.agent-worktree")
   local function create()
     local wt, err = worktree.create(cwd, task.id)
@@ -3266,7 +3288,7 @@ local function prepare_task_worktree(cwd, task, cb)
   end)
 end
 
-local function same_dir(a, b)
+function task_ops.same_dir(a, b)
   if not a or not b then return false end
   local function n(path) return (vim.fn.fnamemodify(path, ":p"):gsub("/+$", "")) end
   return n(a) == n(b)
@@ -3277,14 +3299,14 @@ local function link_new_task_thread(cwd, task, provider_name, previous_threads, 
   thread_cwd = thread_cwd or cwd
   local known = {}
   for _, thread in ipairs(previous_threads) do
-    if thread.provider == provider_name and same_dir(thread.run_cwd or thread.cwd, thread_cwd) and thread.id then known[thread.id] = true end
+    if thread.provider == provider_name and task_ops.same_dir(thread.run_cwd or thread.cwd, thread_cwd) and thread.id then known[thread.id] = true end
   end
   local attempts = 0
   local function find_thread()
     attempts = attempts + 1
     collect_threads(function(threads)
       for _, thread in ipairs(threads) do
-        if thread.id and thread.provider == provider_name and same_dir(thread.run_cwd or thread.cwd, thread_cwd) and not known[thread.id] then
+        if thread.id and thread.provider == provider_name and task_ops.same_dir(thread.run_cwd or thread.cwd, thread_cwd) and not known[thread.id] then
           if launched_session then
             launched_session.thread_id = thread.id
             launched_session.tab_id = "task:" .. task.id
@@ -3336,7 +3358,7 @@ local function send_task_to_session(entry, prompt, session)
   end
 end
 
-local function dispatch_entry(entry)
+function task_ops.dispatch(entry)
   local task = entry.task
   local title = task.title or "Untitled task"
   local prompt = "Work on this task in the current project.\n\nTask: " .. title
@@ -3428,7 +3450,7 @@ local function dispatch_entry(entry)
         vim.notify("Could not save this task", vim.log.levels.ERROR)
         return
       end
-      prepare_task_worktree(entry.cwd, tracked, function(wt)
+      task_ops.prepare(entry.cwd, tracked, function(wt)
         require("lenn.agent-tasks").update_local(entry.cwd, tracked.id, {
           status = "in_progress",
           worktree = { path = wt.path, branch = wt.branch, base = wt.base, base_branch = wt.base_branch },
@@ -3470,12 +3492,12 @@ local function dispatch_task()
   local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
   if not entry or (entry.kind ~= "local" and entry.kind ~= "issue") then return end
   local pending = entry.kind == "local" and require("lenn.agent-tasks").pending_dependencies(entry.cwd, entry.task) or {}
-  if #pending == 0 then return dispatch_entry(entry) end
+  if #pending == 0 then return task_ops.dispatch(entry) end
   local names = vim.tbl_map(function(t) return "“" .. (t.title or t.id) .. "” (" .. (t.status or "pending") .. ")" end, pending)
   vim.ui.select({ "Esperar", "Lanzar igual" }, {
     prompt = "Bloqueada por " .. table.concat(names, ", ") .. ":",
   }, function(choice)
-    if choice == "Lanzar igual" then dispatch_entry(entry) end
+    if choice == "Lanzar igual" then task_ops.dispatch(entry) end
   end)
 end
 
@@ -4243,9 +4265,18 @@ function M.ensure_threads_buf()
     { buffer = threads_buf, desc = "Verify task criteria" })
   vim.keymap.set("n", "R", function() if active_threads_tab == "tasks" then set_task_role() end end,
     { buffer = threads_buf, desc = "Set task role" })
-  vim.keymap.set("n", "F", function() if active_threads_tab == "tasks" then set_task_files() end end,
+  vim.keymap.set("n", "F", function() if active_threads_tab == "tasks" then task_ops.set_files() end end,
     { buffer = threads_buf, desc = "Set files the task owns" })
-  vim.keymap.set("n", "B", function() if active_threads_tab == "tasks" then set_task_depends() end end,
+  vim.keymap.set("n", "C", function()
+    if active_threads_tab ~= "tasks" then return end
+    local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
+    if not entry or entry.kind ~= "local" then return end
+    if not entry.task.worktree then
+      return vim.notify("This task has no worktree yet: dispatch it with >", vim.log.levels.INFO)
+    end
+    task_ops.finalize(entry.cwd, entry.task.id, { force = true })
+  end, { buffer = threads_buf, desc = "Commit task worktree, mark ready to integrate" })
+  vim.keymap.set("n", "B", function() if active_threads_tab == "tasks" then task_ops.set_depends() end end,
     { buffer = threads_buf, desc = "Set task dependencies" })
   vim.keymap.set("n", "S", function()
     if active_threads_tab ~= "threads" then return end
@@ -4424,7 +4455,58 @@ project_file_stats = function(cwd)
   return snapshot
 end
 
+--- Commit what a task's agent left in its worktree and mark the task ready to
+--- integrate. Called when its session ends (only while the task is still in
+--- progress), from C, and when verification passes (opts.force).
+--- Returns true when the branch has work to integrate.
+function task_ops.finalize(cwd, task_id, opts)
+  opts = opts or {}
+  local tasks, roles = require("lenn.agent-tasks"), require("lenn.agent-roles")
+  local worktree = require("lenn.agent-worktree")
+  local task = tasks.find(cwd, task_id)
+  if not task or not task.worktree or not task.worktree.path then return false end
+  if not opts.force and task.status ~= "in_progress" then return false end
+  if not worktree.exists(cwd, task.worktree.path) then
+    vim.notify("Worktree of “" .. (task.title or task_id) .. "” no longer exists", vim.log.levels.WARN)
+    return false
+  end
+  local ok, result = worktree.commit(task.worktree.path, "nvmoon: " .. (task.title or task_id),
+    roles.load(cwd).worktree.copy)
+  if not ok then
+    vim.notify("Could not commit the worktree of “" .. (task.title or task_id) .. "”: " .. tostring(result),
+      vim.log.levels.ERROR)
+    return false
+  end
+  local files = worktree.changed_files(task.worktree.path, task.worktree.base)
+  if #files == 0 then
+    vim.notify("“" .. (task.title or task_id) .. "”: no changes in its worktree", vim.log.levels.INFO)
+    return false
+  end
+  local scope = opts.scope
+  if not scope and task.files and #task.files > 0 then
+    scope = roles.effective_scope(roles.get(cwd, task.role), task.files)
+  end
+  local outside = roles.out_of_scope(cwd, task.role, files, scope)
+  local _, head = worktree.git({ "rev-parse", "HEAD" }, task.worktree.path)
+  tasks.update_local(cwd, task.id, {
+    status = "ready_to_integrate",
+    changes = { files = files, commit = head, committed_at = os.time(),
+      out_of_scope = #outside > 0 and outside or nil },
+  })
+  refresh_tasks(cwd)
+  vim.notify(string.format("“%s” ready to integrate: %d file%s on %s", task.title or task_id, #files,
+    #files == 1 and "" or "s", task.worktree.branch), vim.log.levels.INFO)
+  if #outside > 0 then
+    vim.notify("“" .. (task.title or task_id) .. "” changed files outside its scope: " .. table.concat(outside, ", "),
+      vim.log.levels.WARN)
+  end
+  return true
+end
+
 open_task_changes = function(session)
+  if session.task_id and session.cwd then
+    task_ops.finalize(session.cwd, session.task_id, { scope = session.scope })
+  end
   if not session.change_snapshot then return end
   local run_cwd = session.run_cwd or session.cwd
   local now = project_file_stats(run_cwd)
@@ -4570,7 +4652,7 @@ local function get_agent_tabs()
         provider = task.thread.provider,
         thread_id = task.thread.id,
         role = task.role,
-        run_cwd = task_run_cwd(task),
+        run_cwd = task_ops.run_cwd(task),
       }
     end
   end
@@ -5101,7 +5183,7 @@ end
 -- never stops the others. Only the same thread is never run twice.
 
 --- Live direct session already attached to `thread_id`, if any.
-local function live_session_for_thread(thread_id)
+function session_ops.live_for_thread(thread_id)
   if not thread_id or thread_id == "resume-picker" then return nil end
   for _, s in ipairs(direct_agent_sessions) do
     if s.running and s.thread_id == thread_id and s.bufnr and vim.api.nvim_buf_is_valid(s.bufnr) then
@@ -5112,7 +5194,7 @@ local function live_session_for_thread(thread_id)
 end
 
 --- Show a direct session in whichever agent window is available.
-local function show_direct_session(session)
+function session_ops.show(session)
   local win = (agent_win and vim.api.nvim_win_is_valid(agent_win) and agent_win)
     or (agent_explorer_win and vim.api.nvim_win_is_valid(agent_explorer_win) and agent_explorer_win)
   current_provider = session.provider
@@ -5127,11 +5209,14 @@ local function show_direct_session(session)
   render_agent_tabs()
 end
 
---- Forget finished sessions that no longer back a tab (no task) and are not on screen.
-local function prune_finished_sessions()
+--- Forget finished sessions that no longer back a tab and are not on screen.
+function session_ops.prune_finished()
   for i = #direct_agent_sessions, 1, -1 do
     local s = direct_agent_sessions[i]
-    if not s.running and not s.task_id and s ~= current_term then
+    local task = s.task_id and require("lenn.agent-tasks").find(s.cwd, s.task_id)
+    -- A finished task session keeps its tab only while the task is in progress.
+    local keeps_tab = task and task.status == "in_progress"
+    if not s.running and not keeps_tab and s ~= current_term then
       local valid = s.bufnr and vim.api.nvim_buf_is_valid(s.bufnr)
       if not valid or #vim.fn.win_findbuf(s.bufnr) == 0 then
         if valid then pcall(vim.api.nvim_buf_delete, s.bufnr, { force = true }) end
@@ -5143,12 +5228,12 @@ end
 
 function M.launch_provider(provider_name, thread_id, project_cwd, force_new, initial_prompt, session_context)
   -- Resuming a thread that is already running just brings its terminal back.
-  local live = live_session_for_thread(thread_id)
+  local live = session_ops.live_for_thread(thread_id)
   if live then
-    show_direct_session(live)
+    session_ops.show(live)
     return
   end
-  prune_finished_sessions()
+  session_ops.prune_finished()
 
   current_provider = provider_name
   current_thread_id = thread_id
@@ -5477,7 +5562,8 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     vim.b[bufnr].agent_role = role_name
     selected_agent_tab = current_term.tab_id
     if current_term.task_id and current_term.change_snapshot then
-      local review_context = { cwd = project_cwd, run_cwd = run_cwd, change_snapshot = current_term.change_snapshot }
+      local review_context = { cwd = project_cwd, run_cwd = run_cwd, change_snapshot = current_term.change_snapshot,
+        task_id = current_term.task_id, scope = session_context and session_context.scope }
       vim.api.nvim_create_autocmd("TermClose", {
         buffer = bufnr,
         once = true,
