@@ -18,6 +18,7 @@
 --   }
 --
 -- Capabilities: read, create, edit, delete, execute, test, git, review
+-- A role may also list extra Claude Code `deny` rules, e.g. "Bash(git push:*)".
 -- Supported providers so far: Claude Code (others launch without restrictions).
 
 local M = {}
@@ -52,6 +53,16 @@ local DEFAULT_ROLES = {
     capabilities = { "read", "create", "edit", "delete", "execute", "test" },
     scope = { "**" },
   },
+  integrator = {
+    title = "Integrador",
+    description = "Integra en la rama actual las ramas de las tareas terminadas: hace merge, resuelve conflictos respetando la intención de cada tarea y ejecuta sus verificaciones.",
+    capabilities = { "read", "edit", "test", "git" },
+    scope = { "**" },
+    -- Integration only: publishing, rewriting history and cleanup stay with the user / NvMoon.
+    deny = { "Bash(git push:*)", "Bash(git reset --hard:*)", "Bash(git rebase:*)", "Bash(git branch -D:*)",
+      "Bash(git branch -d:*)", "Bash(git worktree:*)", "Bash(git clean:*)", "Bash(git checkout -b:*)",
+      "Bash(git switch:*)" },
+  },
   auditor = {
     title = "Auditor",
     description = "Comprueba los criterios de aceptación, busca errores y regresiones, revisa calidad y que se respete la especificación. Puede corregir errores puntuales.",
@@ -60,7 +71,7 @@ local DEFAULT_ROLES = {
   },
 }
 
-local ROLE_ORDER = { "coordinator", "analyst", "architect", "developer", "auditor" }
+local ROLE_ORDER = { "coordinator", "analyst", "architect", "developer", "auditor", "integrator" }
 
 -- ─── Config loading ─────────────────────────────────────────────────────────
 
@@ -239,6 +250,7 @@ function M.claude_permissions(cwd, name, role, extra)
     end
   end
 
+  vim.list_extend(deny, role.deny or {})
   return { allow = allow, deny = deny }, config.enforcement
 end
 
@@ -291,7 +303,8 @@ end
 
 -- ─── Display ────────────────────────────────────────────────────────────────
 
-local SHORT = { coordinator = "coord", analyst = "ana", architect = "arch", developer = "dev", auditor = "audit" }
+local SHORT = { coordinator = "coord", analyst = "ana", architect = "arch", developer = "dev", auditor = "audit",
+  integrator = "integ" }
 
 --- Compact tag for tab labels: role.short, a known abbreviation, or the first 5 chars.
 function M.short(cwd, name)

@@ -2810,6 +2810,8 @@ local function render_tasks()
       { id = "pending", title = "Pending", icon = nf.task_pending, hl = "AgentTaskPending" },
       { id = "in_progress", title = "In progress", icon = nf.task_progress, hl = "AgentTaskInProgress" },
       { id = "ready_to_integrate", title = "Ready to integrate", icon = nf.task_ready, hl = "AgentTaskReady" },
+      { id = "integrating", title = "Integrating", icon = nf.task_progress, hl = "AgentTaskReady" },
+      { id = "conflict", title = "Conflict", icon = nf.task_failed, hl = "AgentTaskFailed" },
       { id = "completed", title = "Completed", icon = nf.task_done, hl = "AgentTaskCompleted" },
       { id = "failed", title = "Failed", icon = nf.task_failed, hl = "AgentTaskFailed" },
       { id = "archived", title = "Archived", icon = nf.task_archived, hl = "AgentTaskArchived" },
@@ -4267,6 +4269,9 @@ function M.ensure_threads_buf()
     { buffer = threads_buf, desc = "Set task role" })
   vim.keymap.set("n", "F", function() if active_threads_tab == "tasks" then task_ops.set_files() end end,
     { buffer = threads_buf, desc = "Set files the task owns" })
+  vim.keymap.set("n", "I", function()
+    if active_threads_tab == "tasks" then require("lenn.agent-integrator").integrate(task_project_cwd) end
+  end, { buffer = threads_buf, desc = "Integrate ready tasks (integrator agent)" })
   vim.keymap.set("n", "C", function()
     if active_threads_tab ~= "tasks" then return end
     local entry = task_row_map[vim.api.nvim_win_get_cursor(0)[1]]
@@ -4494,8 +4499,10 @@ function task_ops.finalize(cwd, task_id, opts)
       out_of_scope = #outside > 0 and outside or nil },
   })
   refresh_tasks(cwd)
-  vim.notify(string.format("“%s” ready to integrate: %d file%s on %s", task.title or task_id, #files,
-    #files == 1 and "" or "s", task.worktree.branch), vim.log.levels.INFO)
+  local waiting = #require("lenn.agent-integrator").ready(cwd)
+  vim.notify(string.format("“%s” ready to integrate: %d file%s on %s — %d task%s waiting, press I or :AgentIntegrate",
+    task.title or task_id, #files, #files == 1 and "" or "s", task.worktree.branch, waiting, waiting == 1 and "" or "s"),
+    vim.log.levels.INFO)
   if #outside > 0 then
     vim.notify("“" .. (task.title or task_id) .. "” changed files outside its scope: " .. table.concat(outside, ", "),
       vim.log.levels.WARN)
@@ -4504,6 +4511,12 @@ function task_ops.finalize(cwd, task_id, opts)
 end
 
 open_task_changes = function(session)
+  if session.on_finish then
+    local on_finish = session.on_finish
+    session.on_finish = nil -- once
+    local ok, err = pcall(on_finish, session)
+    if not ok then vim.notify("Agent session hook failed: " .. tostring(err), vim.log.levels.ERROR) end
+  end
   if session.task_id and session.cwd then
     task_ops.finalize(session.cwd, session.task_id, { scope = session.scope })
   end
@@ -5321,6 +5334,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       provider = provider_name,
       cwd = project_cwd,
       run_cwd = run_cwd,
+      on_finish = session_context and session_context.on_finish,
       thread_id = thread_id,
       task_id = session_context and session_context.task_id,
       task_title = session_context and session_context.task_title,
@@ -5424,6 +5438,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
       provider = provider_name,
       cwd = project_cwd,
       run_cwd = run_cwd,
+      on_finish = session_context and session_context.on_finish,
       thread_id = thread_id,
       task_id = session_context and session_context.task_id,
       task_title = session_context and session_context.task_title,
@@ -5554,6 +5569,7 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     current_term.task_title = session_context and session_context.task_title
     current_term.change_snapshot = session_context and session_context.change_snapshot
     current_term.run_cwd = run_cwd
+    current_term.on_finish = session_context and session_context.on_finish
     current_term.tab_id = (session_context and session_context.tab_id) or ("session:" .. tostring(bufnr))
     vim.b[bufnr].agent_thread_id = thread_id
     vim.b[bufnr].agent_task_id = current_term.task_id
@@ -5561,9 +5577,10 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
     current_term.role = role_name
     vim.b[bufnr].agent_role = role_name
     selected_agent_tab = current_term.tab_id
-    if current_term.task_id and current_term.change_snapshot then
+    if (current_term.task_id and current_term.change_snapshot) or current_term.on_finish then
       local review_context = { cwd = project_cwd, run_cwd = run_cwd, change_snapshot = current_term.change_snapshot,
-        task_id = current_term.task_id, scope = session_context and session_context.scope }
+        task_id = current_term.task_id, scope = session_context and session_context.scope,
+        on_finish = current_term.on_finish }
       vim.api.nvim_create_autocmd("TermClose", {
         buffer = bufnr,
         once = true,
@@ -5660,13 +5677,19 @@ function M.focus_session(session)
 end
 
 -- Start a new thread in project_cwd with an initial prompt (used by handoffs).
-function M.start_thread_with_prompt(provider_name, project_cwd, prompt)
+--- session_context (optional): { role, task_title, tab_id, run_cwd, scope, test_commands,
+--- on_finish = function(session) end }  -- on_finish runs once when the agent process exits
+function M.start_thread_with_prompt(provider_name, project_cwd, prompt, session_context)
   if current_workspace_mode ~= "full" then
     M.set_mode("full")
   elseif not panels_visible then
     open_panels()
   end
-  launch_in_project(provider_name, project_cwd, prompt, function() render_agent_panel() end)
+  launch_in_project(provider_name, project_cwd, prompt, function() render_agent_panel() end, session_context)
+end
+
+function M.refresh_tasks(cwd)
+  refresh_tasks(cwd)
 end
 
 -- All saved threads across providers/projects, newest first (async because

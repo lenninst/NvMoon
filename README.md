@@ -597,6 +597,17 @@ Every task dispatched to a new thread runs in its **own git worktree and branch*
 
 **When the agent finishes**, NvMoon commits everything it left in the worktree (`nvmoon: <task title>`, git hooks skipped, `worktree.copy` files excluded) and moves the task to **Ready to integrate**. The task shows its branch and how many files changed; files outside the task scope (task files ∩ role scope) are listed in red and reported with a warning. This happens when the agent session exits, when `v` verification passes, or on demand with `C` (commit now and mark ready, while the agent keeps running). A task with a worktree reaches **Completed** only after its branch is integrated. Tasks that depend on it stay blocked until then.
 
+### Integrating Task Branches
+
+Ready branches are merged by an **integrator agent** (role `integrator`), never by hand:
+
+1. Press `I` in the Tasks panel, `space a I`, or run `:AgentIntegrate`.
+2. Pick the tasks to integrate (all ready ones are selected; `Conflict` tasks from a previous run can be retried) and the agent (Claude Code enforces the role).
+3. The tasks move to **Integrating** and the agent runs in the **main checkout**: it merges each `nvmoon/<id>` branch into the current branch (dependencies first) with `git merge --no-ff`, resolves conflicts keeping the intent of both tasks, runs each task's verification command, aborts a merge it cannot resolve, and writes a report to `.nvmoon/integrations/<timestamp>.md`.
+4. When you close that session, NvMoon checks which branches are now contained in `HEAD`: those tasks become **Completed** and their worktree and branch are removed; the others become **Conflict** and keep their worktree.
+
+The `integrator` role may edit everything, run git and the tasks' verification commands, but `git push`, `reset --hard`, `rebase`, `clean`, `switch`, `checkout -b`, deleting branches and `git worktree` are denied (any role can add such rules with a `deny` list in `agents.json`). If Neovim closes during an integration, `:AgentIntegrate` offers to check its result. Integrating with uncommitted changes in the project asks first, since git will not merge over them.
+
 Optional setup per project in `.nvmoon/agents.json`:
 
 ```json

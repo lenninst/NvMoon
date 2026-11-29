@@ -102,6 +102,11 @@ return {
         desc = "Agents: new role",
       },
       {
+        "<leader>aI",
+        function() require("lenn.agent-integrator").integrate() end,
+        desc = "Agents: integrate ready tasks",
+      },
+      {
         "<leader>aW",
         function() require("lenn.agent-worktree").browse() end,
         desc = "Agents: task worktrees",
