@@ -65,6 +65,9 @@ NvMoon features **4 workspace modes** that let you switch the entire layout to m
 | **Tasks Panel** | **Threads Panel** |
 | Create, assign, and track tasks across multiple agents. | Browse, create, and manage agent sessions across projects. |
 | ![Tasks Panel](resources/taskpanels.png) | ![Threads Panel](resources/threadspanel.png) |
+| **Agent Chats** | |
+| Chat with persistent agents 1:1 or in group channels. | |
+| ![Agent Chats](resources/nvmoonBot.png) | |
 
 </div>
 
@@ -95,6 +98,7 @@ Switch workspaces with `space w` or cycle through modes with `space w w`. Curren
 - [AI, Codex and Terminal](#ai-codex-and-terminal)
 - [Tasks Panel](#tasks-panel)
 - [Threads Panel](#threads-panel)
+- [Agent Chats (persistent agents & channels)](#agent-chats-persistent-agents--channels)
 - [Remote (Distant)](#remote-distant)
 - [Debug](#debug)
 - [Start Screen](#start-screen)
@@ -115,7 +119,7 @@ Switch workspaces with `space w` or cycle through modes with `space w w`. Curren
 
 | Key | Group | Contents |
 |-----|-------|----------|
-| `space a` | Agents | OpenCode, Codex, Claude Code, threads, shared panel |
+| `space a` | Agents | OpenCode, Codex, Claude Code, threads, shared panel, agent chats |
 | `space b` | Buffers | cycle, jump, close, sort |
 | `space d` | Debug | breakpoints, dap-view, python tests |
 | `space e` | Explorer | neo-tree, wayfinder |
@@ -364,6 +368,8 @@ the context picker popover.
 | **Image** | Attach an image file for vision-capable models. |
 | **Selection** | Include the current visual selection from the editor. |
 | **Branch Diff** | Attach the current branch diff as context. |
+| **Agent chats** | Attach the conversation of a persistent agent (1:1) or of a channel (`@Chat:<name>` / `@Chat:#channel`). |
+| **Audio** | Record a voice note or attach an audio file; it is transcribed locally (whisper.cpp / openai-whisper) and the text goes into the prompt. |
 
 After selecting a context item, it appears as an `@mention` in the compose
 window. Press `Ctrl-s` to send the composed prompt to the active agent.
@@ -702,6 +708,84 @@ Flow: source thread → pick target (**an open session** of any provider, **a ne
 - Summaries are generated with `claude -p --model haiku --tools "" --no-session-persistence`: no tools, and the summarizer run does not appear as a thread. If it is unavailable or fails, the most recent part of the transcript is stored uncompressed (`method: raw`).
 - Long threads keep the first user message (the original goal) plus as many recent messages as fit.
 - Handoffs are stored per project in `.nvmoon/handoffs/<timestamp>-<title>.md`, with frontmatter pointing to the source thread. They are plain Markdown: edit them before handing them over if needed.
+---
+
+## Agent Chats (persistent agents & channels)
+
+<div align="center">
+
+![Agent Chats](resources/nvmoonBot.png)
+
+*A messenger inside Neovim: talk to your own specialized agents one by one or put them together in a group.*
+
+</div>
+
+Besides coding-agent threads, NvMoon has **persistent agents**: agents with their own identity, memory, chat history and scheduled tasks, per project. You create them for a purpose (a reviewer, a researcher, a reading buddy…), chat with them like contacts, and group them into **channels** where they talk to you and to each other.
+
+### Persistent agents
+
+- Each agent has a **SOUL.md** (who it is, how it behaves) and a **MEMORY.md** (what it remembers between conversations). Both live in `<project>/.nvmoon/persistent-agents/<name>/` (channels in `.nvmoon/channels/<name>/`) and are plain Markdown you can edit.
+- Agents run headless on **Claude Code**, **Codex** or **OpenCode**, resuming one session per agent. Switch provider/model at any time (`M` in the chat or the **modelos** button).
+- Permissions are restricted: they can read the project, edit only their own memory, and run the shell commands you allow-list (`c`). Non-Claude providers save memories through a `<memoria>…</memoria>` block that NvMoon appends to MEMORY.md.
+- **Scheduled tasks**: give an agent recurring prompts (daily summary, check the build, …) with `t` or `:AgentSchedule`.
+
+### Channels (group chats)
+
+A channel (`#name`) groups several agents with a shared purpose:
+
+- `@agent question` → only the mentioned agents answer.
+- No mention → every member takes a turn, in order, reading what the previous ones said; an agent with nothing to add stays silent.
+- An agent that mentions another member hands the turn to it, so agents can consult each other. A round stops after a few turns so they don't talk in circles.
+- Each member has its own session per channel but shares its SOUL.md and MEMORY.md, so what it learns in the group stays with it.
+
+### Sharing context
+
+- In any chat, `<C-a>` attaches context: files, threads, handoffs, images, audio notes, **or the conversation of another agent or channel**.
+- From coding-agent terminals, the **Agent chats** provider of [Agent Context](#agent-context) brings a chat or channel into a Claude Code / Codex / OpenCode session, and threads/handoffs can be attached to a persistent agent the same way.
+
+### Opening the messenger
+
+In **Plan mode** (`space w 4`) the messenger is the center of the layout: contacts on the left, conversation in the middle, plan panel on the right. It also opens on its own:
+
+| Key / Command | Description |
+|---------------|-------------|
+| `space a c` / `:AgentChat [name]` | Chat with a persistent agent |
+| `space a S` / `:AgentSchedule [name]` | Scheduled tasks of an agent |
+| `:Agents` | Pick an agent (or create one) and open its chat |
+| `:AgentChats` | Messenger (contacts + conversation) in a new tab |
+| `:AgentNew [name]` | Create a persistent agent |
+| `:AgentChannel [name]` | Open a channel; without a name, create one |
+| `:AgentModel [name]` | Change an agent's provider / model |
+| `:AgentDelete [name]` | Delete an agent |
+
+**Contacts list**
+
+| Key | Action |
+|-----|--------|
+| `<CR>` / `l` / click | Open chat |
+| `/` | Search agent or channel |
+| `+` | New agent or channel |
+| `n` / `A` · `C` | New agent · new channel |
+| `t` | Scheduled tasks (agent) / add agent (channel) |
+| `d` | Delete agent / channel |
+| `<Tab>` | Go to the conversation |
+| `r` | Refresh |
+
+**Conversation**
+
+| Key | Action |
+|-----|--------|
+| `<CR>` | Send (in the input) |
+| `<C-j>` | New line |
+| `<C-a>` / `<C-x>` | Attach context / remove the last attachment |
+| `<C-k>` | Jump from input to conversation |
+| `i` | Write |
+| `M` | Change provider / model |
+| `x` | Cancel the current answer (or the channel round) |
+| `R` | New session (memory is kept) |
+| `s` · `m` · `c` · `t` | Edit SOUL.md · MEMORY.md · allowed commands · scheduled tasks (1:1 chat) |
+| `a` · `g` · `e` | Add agent · manage members · purpose (channel) |
+| `q` | Close / back to contacts |
 
 ---
 
