@@ -20,7 +20,11 @@ return {
       picker = {
         type = "snacks",
       },
-      auto_load = false,
+      -- Never restore the last session (or the current directory's session)
+      -- on startup. Neovim must always open empty and show the start screen;
+      -- sessions are loaded only when the user picks a project explicitly.
+      last_session_on_startup = false,
+      dashboard_mode = true,
     },
     keys = {
       { "<leader>p",  "<cmd>NeovimProjectDiscover<cr>", desc = "Projects: recent" },

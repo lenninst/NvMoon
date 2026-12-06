@@ -2594,22 +2594,53 @@ local function task_details_lines(entry, width)
 end
 
 update_threads_winbar = function()
-  -- Fixed winbar: Tabs + Project Title (Tasks only) + Pills (Tasks only)
+  -- Fixed winbar: Tabs + Project Title (Tasks only) + Pills (Tasks only).
+  -- Every label is clickable so mouse users can switch tabs and pills too.
   if not threads_win or not vim.api.nvim_win_is_valid(threads_win) then return end
+  local function clickable(id, hl, text)
+    return string.format(
+      "%%%d@v:lua.require'lenn.agent-workspace'._threads_winbar_click@%%#%s#%s%%T",
+      id, hl, text
+    )
+  end
   local items = {}
-  -- Tabs
+  -- Cell ranges (relative to the winbar start) for mouse hit-testing. Native
+  -- winbar clicks already work, but this panel maps <LeftMouse> for row
+  -- actions, which would otherwise swallow clicks on its own winbar.
+  local hits = {}
+  local cursor_cell = 0
+  local function add_clickable(id, hl, text)
+    local width = vim.fn.strdisplaywidth(text)
+    hits[#hits + 1] = { id = id, first = cursor_cell + 1, last = cursor_cell + width }
+    cursor_cell = cursor_cell + width
+    table.insert(items, clickable(id, hl, text))
+  end
+  local function add_plain(text)
+    cursor_cell = cursor_cell + vim.fn.strdisplaywidth(text)
+    table.insert(items, text)
+  end
+  -- Tabs. Keep the labels compact: this panel can be only ~28 columns wide,
+  -- and the tabs must stay visible when the Task pills appear.
   local threadsHl = active_threads_tab == "threads" and "AgentTabActive" or "AgentTabInactive"
   local tasksHl = active_threads_tab == "tasks" and "AgentTabActive" or "AgentTabInactive"
-  table.insert(items, "%#" .. threadsHl .. "# Threads %#" .. "AgentTabInactive" .. "#   %#" .. tasksHl .. "# Tasks %#" .. "AgentTabInactive" .. "#")
+  add_clickable(1, threadsHl, "Threads")
+  add_plain(" ")
+  add_clickable(2, tasksHl, "Tasks")
   -- Pills (only in Tasks tab)
   if active_threads_tab == "tasks" then
     local localPillHl = active_task_pill == "local" and "AgentPillActive" or "AgentPillInactive"
     local githubPillHl = active_task_pill == "github" and "AgentPillActive" or "AgentPillInactive"
     local localText = active_task_pill == "local" and "[Local]" or "Local"
     local githubText = active_task_pill == "github" and "[GitHub]" or "GitHub"
-    table.insert(items, "   %#" .. localPillHl .. "# " .. localText .. " %#" .. "AgentPillInactive" .. "#   %#" .. githubPillHl .. "# " .. githubText .. " %#" .. "AgentPillInactive" .. "#")
+    add_plain("  ")
+    add_clickable(3, localPillHl, localText)
+    add_plain(" ")
+    add_clickable(4, githubPillHl, githubText)
   end
-  vim.wo[threads_win].winbar = table.concat(items, "")
+  M._threads_winbar_hits = hits
+  -- Truncate the end (not the start) when the panel is too narrow, so the
+  -- Threads/Tasks tabs never scroll out of view.
+  vim.wo[threads_win].winbar = table.concat(items, "") .. "%<"
 end
 
 local function render_tasks()
@@ -2624,6 +2655,18 @@ local function render_tasks()
   b:add({ { " " .. nf.ui_root_folder_open .. " ", "AgentCurrentProject" },
     { M._ui.fit(project_name(cwd), width - 10), "AgentCurrentProject" } },
     { "[/]", "AgentBadge" })
+
+  -- Saved threads/projects can point at a folder that was moved or deleted.
+  -- Show a clear message instead of letting git calls fail inside the renderer.
+  if vim.fn.isdirectory(cwd) ~= 1 then
+    b:add({})
+    b:add({ { "   " .. nf.task_failed .. " ", "AgentTaskFailed" }, { "Project folder not found", "Comment" } })
+    b:add({ { "   " .. cwd, "Comment" } })
+    b:apply(threads_buf, get_threads_ns())
+    update_threads_winbar()
+    ensure_cursor_on_content()
+    return
+  end
 
   if active_task_pill == "local" then
     local local_tasks = tasks_module.local_tasks(cwd)
@@ -2767,6 +2810,13 @@ local function refresh_tasks(cwd)
   task_project_cwd = cwd or task_project_cwd or vim.fn.getcwd()
   task_load_sequence = task_load_sequence + 1
   local seq = task_load_sequence
+  -- A deleted/moved project has no tasks to load; don't shell out to git for it.
+  if vim.fn.isdirectory(task_project_cwd) ~= 1 then
+    task_issues = {}
+    task_issue_message = nil
+    render_tasks()
+    return
+  end
   task_issue_message = "Loading GitHub issues…"
   render_tasks()
   require("lenn.agent-tasks").issues(task_project_cwd, function(issues, err)
@@ -2782,14 +2832,15 @@ local function selected_project_cwd()
   return project_row_map[row] or (thread_row_map[row] and thread_row_map[row].cwd) or task_project_cwd or vim.fn.getcwd()
 end
 
-local function switch_task_pill()
-  if active_task_pill == "local" then
-    active_task_pill = "github"
-  else
-    active_task_pill = "local"
-  end
+local function set_task_pill(pill)
+  if active_task_pill == pill then return end
+  active_task_pill = pill
   render_tasks()
   render_keymaps_panel()
+end
+
+local function switch_task_pill()
+  set_task_pill(active_task_pill == "local" and "github" or "local")
 end
 
 -- Toggle fold for a task category
@@ -2808,18 +2859,10 @@ local function toggle_task_fold()
   render_tasks()
 end
 
-local function switch_threads_tab()
-  local uv = vim.uv or vim.loop
-  local now = uv.now()
-  if now - last_agent_tab_key_ms < 650 then
-    -- Terminal key repeat has no release event; suppress repeats so a held Tab
-    -- advances only once, requiring a press-and-release cycle to switch again.
-    last_agent_tab_key_ms = now
-    return
-  end
-  last_agent_tab_key_ms = now
+local function set_threads_tab(target)
+  if target == active_threads_tab then return end
 
-  if active_threads_tab == "threads" then
+  if target == "tasks" then
     task_project_cwd = selected_project_cwd()
     active_threads_tab = "tasks"
     active_task_pill = "local"  -- reset to Local pill when entering Tasks
@@ -2841,6 +2884,33 @@ local function switch_threads_tab()
   render_keymaps_panel()
   if threads_win and vim.api.nvim_win_is_valid(threads_win) then
     pcall(vim.api.nvim_win_set_cursor, threads_win, { 1, 0 })
+  end
+end
+
+local function switch_threads_tab()
+  local uv = vim.uv or vim.loop
+  local now = uv.now()
+  if now - last_agent_tab_key_ms < 650 then
+    -- Terminal key repeat has no release event; suppress repeats so a held Tab
+    -- advances only once, requiring a press-and-release cycle to switch again.
+    last_agent_tab_key_ms = now
+    return
+  end
+  last_agent_tab_key_ms = now
+  set_threads_tab(active_threads_tab == "threads" and "tasks" or "threads")
+end
+
+-- Winbar clicks: 1 = Threads tab, 2 = Tasks tab, 3 = Local pill, 4 = GitHub pill.
+function M._threads_winbar_click(minwid, _clicks, button)
+  if button ~= "l" then return end
+  if minwid == 1 then
+    set_threads_tab("threads")
+  elseif minwid == 2 then
+    set_threads_tab("tasks")
+  elseif active_threads_tab == "tasks" and minwid == 3 then
+    set_task_pill("local")
+  elseif active_threads_tab == "tasks" and minwid == 4 then
+    set_task_pill("github")
   end
 end
 
@@ -3604,28 +3674,32 @@ show_task_details_float = function()
   vim.wo[task_details_float].spell = false
   vim.wo[task_details_float].winhighlight = "Normal:AgentTaskSummary,NormalFloat:AgentTaskSummary,FloatBorder:AgentTaskSummaryLabel"
 
-  -- Open file with Enter when cursor is on a file line
-  vim.keymap.set("n", "<CR>", function()
+  -- Open file with Enter (or a click) when cursor is on a file line
+  local function open_details_file()
     local row = vim.api.nvim_win_get_cursor(task_details_float)[1]
     local filePath = task_details_files[row]
-    if filePath then
-      pcall(vim.api.nvim_win_close, task_details_float, true)
-      task_details_float = nil
-      task_details_files = {}
-      -- Try to open the file
-      if vim.fn.filereadable(filePath) > 0 then
-        vim.cmd("edit " .. vim.fn.fnameescape(filePath))
+    if not filePath then return end
+    pcall(vim.api.nvim_win_close, task_details_float, true)
+    task_details_float = nil
+    task_details_files = {}
+    -- Try to open the file
+    if vim.fn.filereadable(filePath) > 0 then
+      vim.cmd("edit " .. vim.fn.fnameescape(filePath))
+    else
+      -- Try relative to current project
+      local projectPath = (task_project_cwd or vim.fn.getcwd()) .. "/" .. filePath
+      if vim.fn.filereadable(projectPath) > 0 then
+        vim.cmd("edit " .. vim.fn.fnameescape(projectPath))
       else
-        -- Try relative to current project
-        local projectPath = (task_project_cwd or vim.fn.getcwd()) .. "/" .. filePath
-        if vim.fn.filereadable(projectPath) > 0 then
-          vim.cmd("edit " .. vim.fn.fnameescape(projectPath))
-        else
-          vim.notify("File not found: " .. filePath, vim.log.levels.WARN)
-        end
+        vim.notify("File not found: " .. filePath, vim.log.levels.WARN)
       end
     end
-  end, { buffer = buf, desc = "Open file" })
+  end
+  vim.keymap.set("n", "<CR>", open_details_file, { buffer = buf, desc = "Open file" })
+  vim.keymap.set("n", "<LeftMouse>", function()
+    M._mouse_row_from_click()
+    open_details_file()
+  end, { buffer = buf, desc = "Click file to open", nowait = true })
 
   -- Close with q or <Esc> (also delete buffer to avoid E95 on reopen)
   local function close_task_details()
@@ -3766,6 +3840,52 @@ function M.ensure_keymaps_buf()
   return keymaps_buf
 end
 
+-- Mouse support: move the cursor to the clicked buffer line and return its row.
+-- The panels are read-only custom buffers, so we position the cursor ourselves
+-- instead of relying on the default <LeftMouse> behaviour.
+function M._mouse_row_from_click()
+  local mp = vim.fn.getmousepos()
+  local win = mp.winid
+  if not win or win == 0 or not vim.api.nvim_win_is_valid(win) then return nil end
+  vim.api.nvim_set_current_win(win)
+  local line = tonumber(mp.line) or 0
+  if line < 1 then return nil end
+  local buf = vim.api.nvim_win_get_buf(win)
+  line = math.min(line, vim.api.nvim_buf_line_count(buf))
+  local col = math.max(0, (tonumber(mp.column) or 1) - 1)
+  pcall(vim.api.nvim_win_set_cursor, win, { line, col })
+  return line
+end
+
+-- Mouse support for winbars: return the clicked cell (1-based, relative to the
+-- window's left edge) when the click landed on the window's winbar, else nil.
+-- Only the top row of a window is a winbar; the statusline on the bottom row
+-- must not be mistaken for one.
+local function winbar_relative_cell()
+  local mp = vim.fn.getmousepos()
+  if tonumber(mp.line) ~= 0 then return nil end
+  local win = mp.winid
+  if not win or win == 0 or not vim.api.nvim_win_is_valid(win) then return nil end
+  local win_pos = vim.api.nvim_win_get_position(win)
+  if tonumber(mp.screenrow) ~= win_pos[1] + 1 then return nil end
+  return tonumber(mp.wincol), win
+end
+
+-- The Threads/Tasks panel maps <LeftMouse> for row actions; without this the
+-- map would consume clicks on its own winbar. Re-dispatch them by hit-testing
+-- the item ranges recorded by update_threads_winbar().
+function M._threads_winbar_mouse()
+  local cell = winbar_relative_cell()
+  if not cell then return false end
+  for _, hit in ipairs(M._threads_winbar_hits or {}) do
+    if cell >= hit.first and cell <= hit.last then
+      M._threads_winbar_click(hit.id, 1, "l", "")
+      return true
+    end
+  end
+  return true
+end
+
 -- Create the skills buffer (lazy, once)
 function M.ensure_skills_buf()
   if skills_buf and vim.api.nvim_buf_is_valid(skills_buf) then
@@ -3781,6 +3901,10 @@ function M.ensure_skills_buf()
 
   vim.keymap.set("n", "s", toggle_skill_in_skills_buf, { buffer = skills_buf, desc = "Toggle skill" })
   vim.keymap.set("n", "<CR>", read_skill_doc_from_skills_buf, { buffer = skills_buf, desc = "Read skill doc" })
+  vim.keymap.set("n", "<LeftMouse>", function()
+    local row = M._mouse_row_from_click()
+    if row and skills_row_map[row] then toggle_skill_in_skills_buf() end
+  end, { buffer = skills_buf, desc = "Click skill to toggle", nowait = true })
   vim.keymap.set("n", "m", open_skill_market, { buffer = skills_buf, desc = "Open Skill Market" })
   vim.keymap.set("n", "r", function() M.refresh_skills() end, { buffer = skills_buf, desc = "Refresh skills" })
   vim.keymap.set("n", "q", function() M.toggle_threads_only() end, { buffer = skills_buf, desc = "Close panels" })
@@ -4134,6 +4258,47 @@ ensure_cursor_on_content = function()
   end
 end
 
+-- Primary action for a clicked row in the Threads/Tasks panel. Tasks without an
+-- agent thread open their details instead of dispatching a new agent, so a
+-- stray click can never start work by accident.
+function M._threads_click_row(row)
+  if active_threads_tab == "tasks" then
+    local entry = task_row_map[row]
+    if not entry then return end
+    if entry.kind == "category" then
+      toggle_task_fold()
+    elseif entry.kind == "local" then
+      if entry.task.thread then
+        open_task_thread()
+      else
+        show_task_details_float()
+      end
+    elseif entry.kind == "issue" then
+      local url = entry.task.html_url or entry.task.url
+      if url then
+        vim.fn.execute("silent! browse " .. url)
+        vim.notify("Opening: " .. url, vim.log.levels.INFO)
+      end
+    end
+    return
+  end
+
+  if action_row_map[row] == "add_project" then
+    M.add_project()
+    return
+  end
+
+  local project_cwd = project_row_map[row]
+  if project_cwd then
+    set_project_expanded(not expanded_projects[project_cwd])
+    return
+  end
+
+  if thread_row_map[row] then
+    M.open_thread()
+  end
+end
+
 -- Create the threads buffer (lazy, once). Edgy will display it in its left edge.
 function M.ensure_threads_buf()
   if threads_buf and vim.api.nvim_buf_is_valid(threads_buf) then
@@ -4152,6 +4317,11 @@ function M.ensure_threads_buf()
   vim.keymap.set("n", "k", skip_empty_up, { buffer = threads_buf, desc = "Up (skip empty)" })
   vim.keymap.set("n", "<Down>", skip_empty_down, { buffer = threads_buf, desc = "Down (skip empty)" })
   vim.keymap.set("n", "<Up>", skip_empty_up, { buffer = threads_buf, desc = "Up (skip empty)" })
+  vim.keymap.set("n", "<LeftMouse>", function()
+    if M._threads_winbar_mouse() then return end
+    local row = M._mouse_row_from_click()
+    if row then M._threads_click_row(row) end
+  end, { buffer = threads_buf, desc = "Click thread/task", nowait = true })
 
   vim.keymap.set("n", "<Tab>", switch_threads_tab, {
     buffer = threads_buf, desc = "Switch Threads/Tasks tab", nowait = true,
@@ -4366,6 +4536,13 @@ function M.open_thread()
 
   local thread = thread_row_map[row]
   if not thread then return end
+  -- Saved threads can point at a project folder that was moved or deleted.
+  -- Opening one would fail on `:cd` (or termopen) with a loud error, so stop
+  -- early and explain what is wrong instead.
+  if thread.cwd and vim.fn.isdirectory(thread.cwd) ~= 1 then
+    vim.notify("Project folder not found: " .. thread.cwd, vim.log.levels.WARN)
+    return
+  end
   current_thread_id = thread.id
   -- A thread from a task worktree resumes there (its project stays the cwd).
   local run_context = thread.run_cwd and { run_cwd = thread.run_cwd } or nil
@@ -4658,6 +4835,8 @@ render_agent_tabs = function()
   end
   if not present then selected_agent_tab = "providers" end
   local items = {}
+  local hits = {}
+  local cursor_cell = 0
   local roles = require("lenn.agent-roles")
   local selected_role = ""
   for index, tab in ipairs(agent_tabs_cache) do
@@ -4667,14 +4846,25 @@ render_agent_tabs = function()
     if tab.role then label = "[" .. roles.short(tab.cwd, tab.role) .. "] " .. label end
     if agent_tab_numbers_visible then label = tostring(index) .. " " .. label end
     local group = tab.id == selected_agent_tab and "AgentTabActive" or "AgentTabInactive"
-    table.insert(items, "%#" .. group .. "# " .. label .. " %#Normal# ")
+    -- Clickable tab: _agent_winbar_click receives the minwid (index) on click.
+    if index > 1 then cursor_cell = cursor_cell + 2 end -- "  " separator
+    local text = " " .. label .. " "
+    local width = vim.fn.strdisplaywidth(text)
+    hits[#hits + 1] = { id = index, first = cursor_cell + 1, last = cursor_cell + width }
+    cursor_cell = cursor_cell + width
+    table.insert(items, string.format(
+      "%%%d@v:lua.require'lenn.agent-workspace'._agent_winbar_click@%%#%s#%s%%T",
+      index, group, text
+    ))
     if tab.id == selected_agent_tab and tab.kind ~= "providers" then
       selected_role = roles.statusline(tab.cwd, tab.role, tab.provider, tab.session and tab.session.scope)
         :gsub("%%", "%%%%")
     end
   end
+  M._agent_tab_hits = hits
+  -- Truncate at the end (role badge first) so early tabs never scroll away.
   vim.wo[agent_win].winbar = table.concat(items, "  ") .. "%="
-    .. (selected_role ~= "" and ("%#Comment#" .. selected_role .. " ") or "")
+    .. (selected_role ~= "" and ("%#Comment#" .. selected_role .. " ") or "") .. "%<"
 end
 
 -- Row -> provider name for the Providers cover (used by <CR> in agent_buf).
@@ -4929,6 +5119,28 @@ select_agent_tab = function(id)
   render_agent_tabs()
 end
 
+-- Winbar clicks: the minwid is the 1-based agent tab index.
+function M._agent_winbar_click(minwid, _clicks, button)
+  if button ~= "l" then return end
+  local tab = get_agent_tabs()[minwid]
+  if tab then select_agent_tab(tab.id) end
+end
+
+-- The Agent panel maps <LeftMouse> to start the provider under the cursor,
+-- which would swallow clicks on its own tab strip. Re-dispatch them by
+-- hit-testing the ranges recorded by render_agent_tabs().
+function M._agent_winbar_mouse()
+  local cell = winbar_relative_cell()
+  if not cell then return false end
+  for _, hit in ipairs(M._agent_tab_hits or {}) do
+    if cell >= hit.first and cell <= hit.last then
+      M._agent_winbar_click(hit.id, 1, "l", "")
+      return true
+    end
+  end
+  return true
+end
+
 local function reveal_agent_tab_numbers()
   local was_visible = agent_tab_numbers_visible
   agent_tab_numbers_visible = true
@@ -5042,6 +5254,13 @@ function M.ensure_agent_buf()
       M.toggle_session()
     end
   end, { buffer = agent_buf, desc = "Start provider under cursor / open agent tab" })
+  vim.keymap.set("n", "<LeftMouse>", function()
+    if M._agent_winbar_mouse() then return end
+    local row = M._mouse_row_from_click()
+    if not row or selected_agent_tab ~= "providers" then return end
+    local provider_name = M._provider_rows[row]
+    if provider_name then launch_in_project(provider_name, vim.fn.getcwd()) end
+  end, { buffer = agent_buf, desc = "Click provider to start", nowait = true })
   -- j/k jump between provider rows on the cover
   for _, spec in ipairs({ { "j", 1 }, { "k", -1 }, { "<Down>", 1 }, { "<Up>", -1 } }) do
     vim.keymap.set("n", spec[1], function()
@@ -5113,6 +5332,11 @@ function M.toggle_session()
 end
 
 launch_in_project = function(provider_name, project_cwd, initial_prompt, on_started, session_context)
+  if vim.fn.isdirectory(project_cwd) ~= 1 then
+    vim.notify("Project folder not found: " .. project_cwd, vim.log.levels.WARN)
+    return
+  end
+
   local function launch()
     M.launch_provider(provider_name, nil, project_cwd, true, initial_prompt, session_context)
     if on_started then vim.schedule(on_started) end
@@ -5228,6 +5452,10 @@ function M.launch_provider(provider_name, thread_id, project_cwd, force_new, ini
   current_provider = provider_name
   current_thread_id = thread_id
   project_cwd = project_cwd or vim.fn.getcwd()
+  if vim.fn.isdirectory(project_cwd) ~= 1 then
+    vim.notify("Project folder not found: " .. project_cwd, vim.log.levels.WARN)
+    return
+  end
   if agent_win and vim.api.nvim_win_is_valid(agent_win) then
     apply_agent_style(agent_win)
   end

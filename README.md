@@ -241,6 +241,11 @@ The **status line** (lualine) shows clickable icons for each explorer source nex
 
 Detects projects in `~/dev/*` and `~/*` via `.git`, `.hg`, `.svn`, `package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`, `.project`.
 
+Sessions are **never restored automatically** on startup: Neovim always opens
+empty on the start screen (or opens the files you pass as arguments). Pick a
+project with `space p` to load its saved session; a project without a session
+starts fresh.
+
 ---
 
 ## Notes (Norg)

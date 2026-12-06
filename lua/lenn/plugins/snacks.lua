@@ -9,8 +9,10 @@ return {
       picker = { enabled = true },
       bigfile = { enabled = true },
       quickfile = { enabled = true },
+      -- NvMoon has its own start screen (lua/lenn/start-screen.lua).
+      -- Keeping the Snacks dashboard enabled would hide it on startup.
       dashboard = {
-        enabled = true,
+        enabled = false,
         preset = {
           header = nf.generic .. "  NvMoon",
         },
