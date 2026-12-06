@@ -92,6 +92,16 @@ return {
         desc = "Agents: handoffs",
       },
       {
+        "<leader>ac",
+        function() require("lenn.persistent-agents").open_chat() end,
+        desc = "Agents: chat con agente persistente",
+      },
+      {
+        "<leader>aS",
+        function() require("lenn.persistent-agents").schedules_menu() end,
+        desc = "Agents: tareas programadas",
+      },
+      {
         "<leader>aR",
         function() require("lenn.agent-roles").browse() end,
         desc = "Agents: roles",

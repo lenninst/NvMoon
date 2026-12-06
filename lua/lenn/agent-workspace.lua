@@ -89,8 +89,9 @@ local panels_visible = false
 --              column between the code buffers and the explorer.
 --   "full"   — All panels visible: threads+skills+keymaps+agent + explorer.
 --              This is the default complete layout.
---   "plan"   — Plan panel (project spec + linked sources) takes priority +
---              agent panel for turning ideas into tasks. No code buffers.
+--   "plan"   — WhatsApp-style chats with the persistent agents (contacts +
+--              conversation in the centre) + the Plan panel (spec + sources)
+--              on the right. No code buffers, no explorer.
 
 local current_workspace_mode = "full"  -- default mode
 
@@ -113,7 +114,7 @@ local workspace_modes = {
   plan = {
     name = "Plan",
     icon = nf.mode_plan,
-    desc = "Plan (spec + sources) + agent for ideas",
+    desc = "Chats con agentes persistentes + Plan (spec + fuentes)",
   },
 }
 
@@ -523,7 +524,8 @@ local function workspace_layout_complete(mode)
     agent = { threads_win, skills_win, keymaps_win, agent_win, find_neo_tree_win() },
     edit = { agent_explorer_win, find_neo_tree_win() },
     full = { threads_win, skills_win, keymaps_win, agent_win, shell_win, find_neo_tree_win() },
-    plan = { req_win, agent_win },
+    plan = { req_win, package.loaded["lenn.persistent-agents.messenger"]
+      and package.loaded["lenn.persistent-agents.messenger"].conv_win() },
   })[mode] or {}
   -- `required` may contain nils (holes), so walk the expected count explicitly
   local expected = ({ agent = 5, edit = 2, full = 6, plan = 2 })[mode] or 0
@@ -590,47 +592,20 @@ local function apply_workspace_mode(mode, opts)
     end
 
   elseif mode == "plan" then
-    -- | Agent | Plan (spec + sources, expands) | Explorer |
-    open_requirements_panel()
-    -- Minimize all editor buffer windows
-    minimize_editor_buffers()
-    -- Open agent as a side panel (just the agent window)
-    -- We'll create a minimal agent panel
+    -- | Chats (contacts) | Conversation (center, expands) | Plan (spec + sources) |
+    -- The agent terminal is not shown here: its buffer stays saved for the
+    -- other modes. The explorer comes back when leaving Plan mode.
     local focus_win = vim.api.nvim_get_current_win()
-    local leftmost_win = nil
-    local leftmost_col = 999999
-    for _, win in ipairs(vim.api.nvim_list_wins()) do
-      local config = vim.api.nvim_win_get_config(win)
-      if config.relative ~= "" then goto continue end
-      if is_workspace_panel(win) then goto continue end
-      if win == req_win then goto continue end
-      local col = config.col or 0
-      if col < leftmost_col then
-        leftmost_col = col
-        leftmost_win = win
-      end
-      ::continue::
-    end
-
-    -- The agent goes immediately left of the Plan panel
-    local base_win = (req_win and vim.api.nvim_win_is_valid(req_win) and req_win)
-      or leftmost_win or find_editor_window(focus_win) or focus_win
-    vim.api.nvim_set_current_win(base_win)
-    vim.cmd("leftabove vsplit")
-    agent_win = vim.api.nvim_get_current_win()
-    local buf_a = M.ensure_agent_buf()
-    vim.api.nvim_win_set_buf(agent_win, buf_a)
-    vim.api.nvim_win_set_width(agent_win, agent_width)
-    vim.wo[agent_win].winfixwidth = true
-    apply_agent_style(agent_win)
-    -- Restore the saved agent terminal buffer into the plan panel
-    restore_agent_term_buf()
-    render_agent_panel()
-    panels_visible = true
-
-    if vim.api.nvim_win_is_valid(focus_win) then
+    pcall(vim.cmd, "Neotree close")
+    open_requirements_panel()
+    minimize_editor_buffers()
+    local ok_m, messenger = pcall(require, "lenn.persistent-agents.messenger")
+    if ok_m then
+      messenger.open({ anchor = req_win })
+    elseif vim.api.nvim_win_is_valid(focus_win) then
       vim.api.nvim_set_current_win(focus_win)
     end
+    panels_visible = true
   end
 
   -- Only one agent panel may exist after any mode switch
@@ -878,7 +853,7 @@ local mode_columns = {
   agent = { "threads", "agent", "explorer" },
   full = { "threads", "agent", "explorer" },
   edit = { "agent", "explorer" },
-  plan = { "agent", "requirements", "explorer" },
+  plan = { "requirements" }, -- + the messenger (fixed contacts, flexible conversation)
 }
 
 calculate_panel_widths = function()
@@ -990,7 +965,8 @@ resize_panels = function()
       vim.wo[win].winfixwidth = true
     end
   end
-  if visible_window(req_win) and current_workspace_mode == "plan" then
+  local messenger = package.loaded["lenn.persistent-agents.messenger"]
+  if visible_window(req_win) and current_workspace_mode == "plan" and not (messenger and messenger.is_open()) then
     vim.wo[req_win].winfixwidth = false
   end
   -- Safety net: never let a layout change leave a giant command line behind
@@ -1028,7 +1004,12 @@ apply_panel_sizes = function()
   end
 
   -- Plan mode: the Plan panel fills the columns left between its neighbours
-  if mode == "plan" and visible_window(req_win) then
+  local messenger = package.loaded["lenn.persistent-agents.messenger"]
+  if mode == "plan" and visible_window(req_win) and messenger and messenger.is_open() then
+    -- Chats + Plan keep their widths; the conversation takes the rest
+    set_fixed_width(req_win, clamp(vim.o.columns * 0.22, 32, 48))
+    messenger.resize()
+  elseif mode == "plan" and visible_window(req_win) then
     local width = vim.o.columns - 1
     for _, win in ipairs({ agent_win, neo_win }) do
       if visible_window(win) then width = width - vim.api.nvim_win_get_width(win) - 1 end
@@ -1273,6 +1254,7 @@ end
 local last_editor_win = nil
 
 is_workspace_panel = function(win)
+  if win and vim.api.nvim_win_is_valid(win) and vim.w[win].lenn_messenger then return true end
   return win == threads_win or win == skills_win or win == keymaps_win or win == agent_win or win == req_win or win == agent_explorer_win or win == shell_win
 end
 
@@ -5736,6 +5718,7 @@ hide_panels = function()
   -- Clean up mode-specific elements (also preserves agent_explorer term buf)
   close_agent_in_explorer()
   close_requirements_panel()
+  pcall(function() require("lenn.persistent-agents.messenger").close() end)
   close_shell_panel()
   panels_visible = false
 end

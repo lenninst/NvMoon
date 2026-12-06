@@ -37,6 +37,8 @@ return {
         { "<leader>ar", desc = "OpenCode: switch thread" },
         { "<leader>ah", desc = "Agents: pass context to another thread" },
         { "<leader>aH", desc = "Agents: handoffs" },
+        { "<leader>ac", desc = "Agents: chat con agente persistente" },
+        { "<leader>aS", desc = "Agents: tareas programadas" },
         { "<leader>aR", desc = "Agents: roles" },
         { "<leader>aN", desc = "Agents: new role" },
         { "<leader>aI", desc = "Agents: integrate ready tasks" },

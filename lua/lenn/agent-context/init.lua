@@ -42,7 +42,9 @@ M.categories = {
   { id = "symbols", name = "Symbols", icon = nf.lualine_outline },
   { id = "threads", name = "Threads", icon = nf.thread },
   { id = "handoff", name = "Handoffs", icon = nf.task_history or nf.thread },
+  { id = "agent_chats", name = "Agent chats", icon = "󰭻" },
   { id = "image", name = "Image", icon = nf.image },
+  { id = "audio", name = "Audio", icon = "󰍬" },
   { id = "selection", name = "Selection", icon = nf.selection },
   { id = "branch_diff", name = "Branch Diff", icon = nf.explorer_git },
 }

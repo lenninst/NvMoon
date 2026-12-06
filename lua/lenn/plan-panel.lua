@@ -10,8 +10,12 @@
 --
 -- Tasks are not shown here: they live in the Threads panel's Tasks tab.
 --
+-- Also lists the project's persistent agents (lenn.persistent-agents): <CR> opens
+-- the chat, A creates one, t manages its scheduled tasks, d deletes it.
+--
 -- Keys: <CR> open · o open with system app · n new doc · a link file · u link URL
---       d delete doc / unlink source · r refresh · q close
+--       A new agent · t agent schedules · d delete doc / unlink source / delete agent
+--       r refresh · q close
 
 local M = {}
 local nf = require("lenn.icons")
@@ -151,8 +155,27 @@ function M.render()
     end
   end
   add("")
+
+  -- In Plan mode the messenger already shows the agents as contacts.
+  if not require("lenn.persistent-agents.messenger").is_open() then
+    local pa = require("lenn.persistent-agents")
+    local pstore = require("lenn.persistent-agents.store")
+    local agents = pstore.list(root)
+    add((" Agentes persistentes (%d)"):format(#agents), "Statement")
+    if #agents == 0 then
+      add("   A crear agente (chat + tareas programadas)", "Comment")
+    end
+    for _, name in ipairs(agents) do
+      local agent = pstore.load(root, name) or {}
+      local next_run = pa.next_run(agent)
+      local busy = pa.is_busy(root, name)
+      add(("   󰚩 %s%s"):format(name, busy and "  · pensando…" or (next_run and ("  · ⏰ " .. pa.when(next_run)) or "")),
+        busy and "DiagnosticInfo" or nil, { kind = "pagent", name = name })
+    end
+    add("")
+  end
   add(" <CR> abrir · o app · n doc · a archivo · u URL", "Comment")
-  add(" d quitar · r refrescar · q cerrar", "Comment")
+  add(" A agente · t tareas del agente · d quitar · r refrescar · q cerrar", "Comment")
 
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -191,6 +214,9 @@ end
 local function open_item(external)
   local item = item_under_cursor()
   if not item then return end
+  if item.kind == "pagent" then
+    return require("lenn.persistent-agents").open_chat(state.root, item.name)
+  end
   local target = item.kind == "doc" and item.path or item.source.target
   local is_text = item.kind == "doc"
     or (item.source.kind == "file" and vim.fn.filereadable(target) == 1
@@ -247,6 +273,9 @@ end
 local function remove_item()
   local item = item_under_cursor()
   if not item then return end
+  if item.kind == "pagent" then
+    return require("lenn.persistent-agents").delete_agent(state.root, item.name)
+  end
   if item.kind == "source" then
     M.unlink_source(state.root, item.source.target)
     vim.notify("Fuente desenlazada (el archivo original no se toca)")
@@ -269,6 +298,11 @@ local function setup_keymaps(buf)
   map("a", link_file, "enlazar archivo")
   map("u", link_url, "enlazar URL")
   map("d", remove_item, "borrar doc / desenlazar fuente")
+  map("A", function() require("lenn.persistent-agents").new_agent(state.root) end, "nuevo agente persistente")
+  map("t", function()
+    local item = item_under_cursor()
+    require("lenn.persistent-agents").schedules_menu(state.root, item and item.kind == "pagent" and item.name or nil)
+  end, "tareas programadas del agente")
   map("r", M.render, "refrescar")
   map("q", M.close, "cerrar")
 end
